@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/sethvargo/go-retry v0.7.0
 	github.com/stretchr/testify v1.11.1
-	golang.org/x/time v0.12.0
+	golang.org/x/time v0.16.0
 )
 
 require (
