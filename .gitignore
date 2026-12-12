@@ -1,0 +1,9 @@
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Taskfile cache
+.task/

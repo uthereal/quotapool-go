@@ -1,0 +1,46 @@
+version: "3"
+
+vars:
+  GO_BIN:
+    sh: which go
+  GOFMT_BIN:
+    sh: which gofmt
+
+tasks:
+  test:
+    desc: Run all unit tests with the race detector
+    method: checksum
+    sources:
+      - "**/*.go"
+      - go.mod
+      - go.sum
+      - "{{.GO_BIN}}"
+    cmds:
+      - go test -race -v ./...
+
+  vet:
+    desc: Run go vet across all packages
+    method: checksum
+    sources:
+      - "**/*.go"
+      - go.mod
+      - go.sum
+      - "{{.GO_BIN}}"
+    cmds:
+      - go vet ./...
+
+  fmt:
+    desc: Format all Go source files with gofmt
+    method: checksum
+    sources:
+      - "**/*.go"
+      - "{{.GOFMT_BIN}}"
+    cmds:
+      - gofmt -w .
+
+  default:
+    method: checksum
+    sources:
+      - Taskfile.yml
+    cmds:
+      - task --list
