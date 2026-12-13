@@ -3,6 +3,7 @@ package quotapool
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/uthereal/quotapool-go/internal/dispatch"
@@ -11,21 +12,21 @@ import (
 )
 
 // Pool manages tiered lease admission and dual-gated HTTP dispatch.
-type Pool[T Tier] struct {
+type Pool[T Tier, K comparable] struct {
 	ratePerNode         uint8
 	maxInFlight         uint8
 	maxAttempts         uint8
 	backoffBase         time.Duration
 	backoffMax          time.Duration
 	healthInterval      time.Duration
-	probe               HealthProbe
+	probe               HealthProbe[K]
 	nowFn               func() time.Time
 	mapTierToHeadroom   map[T]float64
 	mapStatusToFailover map[int]struct{}
 
-	nodes     *nodepool.Pool[Endpoint]
-	leases    *lease.Manager[T]
-	scheduler *dispatch.Scheduler[T, *nodepool.Handle[Endpoint]]
+	nodes     *nodepool.Pool[Endpoint[K], K]
+	leases    *lease.Manager[T, K]
+	scheduler *dispatch.Scheduler[T, K, *nodepool.Handle[Endpoint[K], K]]
 }
 
 // defaultRatePerNode is the default integer RPS limit per endpoint.
@@ -47,14 +48,14 @@ const defaultBackoffMax = 2 * time.Minute
 const defaultHealthInterval = 10 * time.Second
 
 // NewPool constructs a Pool over endpoints with the supplied options.
-func NewPool[T Tier](
-	endpoints []Endpoint, opts ...Option[T],
-) (*Pool[T], error) {
+func NewPool[T Tier, K comparable](
+	endpoints []Endpoint[K], opts ...Option[T, K],
+) (*Pool[T, K], error) {
 	if len(endpoints) == 0 {
 		return nil, ErrNoEndpoints
 	}
 
-	p := &Pool[T]{
+	p := &Pool[T, K]{
 		ratePerNode:       defaultRatePerNode,
 		maxInFlight:       defaultMaxInFlight,
 		maxAttempts:       defaultMaxAttempts,
@@ -71,51 +72,66 @@ func NewPool[T Tier](
 		opt(p)
 	}
 
-	inputs := make([]nodepool.Input[Endpoint], len(endpoints))
+	inputs := make([]nodepool.Input[Endpoint[K], K], len(endpoints))
 	for i := range endpoints {
 		ep := endpoints[i]
+		ep.Tags = slices.Clone(ep.Tags)
 		if ep.Client == nil {
 			ep.Client = http.DefaultClient
 		}
-		inputs[i] = nodepool.Input[Endpoint]{
+		inputs[i] = nodepool.Input[Endpoint[K], K]{
 			ID:     ep.ID,
 			Target: ep,
+			Tags:   ep.Tags,
 		}
 	}
 
-	var nodes *nodepool.Pool[Endpoint]
+	var nodes *nodepool.Pool[Endpoint[K], K]
 
-	leaseOpts := make([]lease.Option[T], 0, len(p.mapTierToHeadroom)+1)
-	leaseOpts = append(leaseOpts, lease.WithNowFunc[T](p.nowFn))
+	leaseOpts := make([]lease.Option[T, K], 0, len(p.mapTierToHeadroom)+2)
+	leaseOpts = append(
+		leaseOpts,
+		lease.WithNowFunc[T, K](p.nowFn),
+		lease.WithOverlapFunc[T, K](func(a K, b K) bool {
+			return nodes.TagsOverlap(a, b)
+		}),
+	)
 	for tier, headroom := range p.mapTierToHeadroom {
-		leaseOpts = append(leaseOpts, lease.WithTierHeadroom(tier, headroom))
+		leaseOpts = append(
+			leaseOpts, lease.WithTierHeadroom[T, K](tier, headroom),
+		)
 	}
 	p.leases = lease.NewManager(
-		func(now time.Time) float64 {
-			return nodes.EffectiveRPS(now)
+		func(now time.Time, tag K) lease.TagCapacity {
+			st := nodes.StatsForTag(now, tag)
+			return lease.TagCapacity{
+				TotalNodes:   st.TotalNodes,
+				AliveNodes:   st.AliveNodes,
+				EffectiveRPS: st.EffectiveRPS,
+			}
 		},
 		leaseOpts...,
 	)
 
-	p.scheduler = dispatch.New[T, *nodepool.Handle[Endpoint]](
-		func(now time.Time, exclude map[string]struct{}) (
-			*nodepool.Handle[Endpoint], time.Time, bool,
+	p.scheduler = dispatch.New[T, K, *nodepool.Handle[Endpoint[K], K]](
+		func(now time.Time, tag K, exclude map[string]struct{}) (
+			*nodepool.Handle[Endpoint[K], K], time.Time, bool,
 		) {
-			return nodes.TryAcquire(now, exclude)
+			return nodes.TryAcquire(now, tag, exclude)
 		},
-		dispatch.WithNowFunc[T, *nodepool.Handle[Endpoint]](p.nowFn),
+		dispatch.WithNowFunc[T, K, *nodepool.Handle[Endpoint[K], K]](p.nowFn),
 	)
 
-	nodeOpts := []nodepool.Option[Endpoint]{
-		nodepool.WithRatePerNode[Endpoint](p.ratePerNode),
-		nodepool.WithMaxInFlight[Endpoint](p.maxInFlight),
-		nodepool.WithBackoff[Endpoint](p.backoffBase, p.backoffMax),
-		nodepool.WithNowFunc[Endpoint](p.nowFn),
-		nodepool.WithOnCapacityChange[Endpoint](func() {
+	nodeOpts := []nodepool.Option[Endpoint[K], K]{
+		nodepool.WithRatePerNode[Endpoint[K], K](p.ratePerNode),
+		nodepool.WithMaxInFlight[Endpoint[K], K](p.maxInFlight),
+		nodepool.WithBackoff[Endpoint[K], K](p.backoffBase, p.backoffMax),
+		nodepool.WithNowFunc[Endpoint[K], K](p.nowFn),
+		nodepool.WithOnCapacityChange[Endpoint[K], K](func() {
 			p.leases.Rebalance()
 			p.scheduler.Notify()
 		}),
-		nodepool.WithOnSlotRelease[Endpoint](func() {
+		nodepool.WithOnSlotRelease[Endpoint[K], K](func() {
 			p.scheduler.Notify()
 		}),
 	}
@@ -123,9 +139,9 @@ func NewPool[T Tier](
 		probeFn := p.probe
 		nodeOpts = append(
 			nodeOpts,
-			nodepool.WithHealthCheck(
+			nodepool.WithHealthCheck[Endpoint[K], K](
 				p.healthInterval,
-				func(ctx context.Context, ep Endpoint) error {
+				func(ctx context.Context, ep Endpoint[K]) error {
 					return probeFn(ctx, ep)
 				},
 			),
@@ -138,11 +154,12 @@ func NewPool[T Tier](
 }
 
 // AcquireLease reserves quota for spec or waits up to spec.MaxWait.
-func (p *Pool[T]) AcquireLease(
-	ctx context.Context, spec LeaseSpec[T],
-) (*Lease[T], error) {
-	inner, err := p.leases.Acquire(ctx, lease.Spec[T]{
+func (p *Pool[T, K]) AcquireLease(
+	ctx context.Context, spec LeaseSpec[T, K],
+) (*Lease[T, K], error) {
+	inner, err := p.leases.Acquire(ctx, lease.Spec[T, K]{
 		Tier:              spec.Tier,
+		Tag:               spec.Tag,
 		EstimatedRequests: spec.EstimatedRequests,
 		Deadline:          spec.Deadline,
 		MaxWait:           spec.MaxWait,
@@ -150,16 +167,22 @@ func (p *Pool[T]) AcquireLease(
 	if err != nil {
 		return nil, err
 	}
-	return &Lease[T]{
+	return &Lease[T, K]{
 		pool:  p,
 		inner: inner,
 	}, nil
 }
 
 // Stats returns a point-in-time snapshot of node and lease capacity metrics.
-func (p *Pool[T]) Stats() PoolStats {
-	nodeStats := p.nodes.Stats(p.nowFn())
-	committed, activeLeases := p.leases.Stats()
+func (p *Pool[T, K]) Stats() PoolStats {
+	var zero K
+	return p.StatsForTag(zero)
+}
+
+// StatsForTag returns a snapshot of node and lease metrics matching tag.
+func (p *Pool[T, K]) StatsForTag(tag K) PoolStats {
+	nodeStats := p.nodes.StatsForTag(p.nowFn(), tag)
+	committed, activeLeases := p.leases.StatsForTag(tag)
 	available := max(0.0, nodeStats.EffectiveRPS-committed)
 
 	return PoolStats{
@@ -176,7 +199,7 @@ func (p *Pool[T]) Stats() PoolStats {
 }
 
 // Close shuts down the lease manager, scheduler, and node pool.
-func (p *Pool[T]) Close() error {
+func (p *Pool[T, K]) Close() error {
 	p.leases.Close()
 	p.scheduler.Close()
 	p.nodes.Close()

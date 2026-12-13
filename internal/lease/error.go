@@ -5,6 +5,9 @@ import "errors"
 // ErrCapacityInsufficient indicates that pool capacity cannot satisfy a lease.
 var ErrCapacityInsufficient = errors.New("insufficient capacity for lease")
 
+// ErrNoHealthyNodes indicates that no healthy endpoints match the request tag.
+var ErrNoHealthyNodes = errors.New("no healthy nodes available")
+
 // ErrWaitTimeout indicates that waiting for lease capacity exceeded MaxWait.
 var ErrWaitTimeout = errors.New("timed out waiting for lease capacity")
 

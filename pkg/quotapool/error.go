@@ -22,7 +22,7 @@ var ErrShedPreempted = lease.ErrShedPreempted
 var ErrInvalidDeadline = lease.ErrInvalidDeadline
 
 // ErrNoHealthyNodes indicates that no untried healthy endpoints remain.
-var ErrNoHealthyNodes = errors.New("no healthy nodes available")
+var ErrNoHealthyNodes = lease.ErrNoHealthyNodes
 
 // ErrMaxAttemptsExceeded indicates all configured failover attempts failed.
 var ErrMaxAttemptsExceeded = errors.New("maximum request attempts exceeded")

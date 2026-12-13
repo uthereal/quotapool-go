@@ -10,13 +10,13 @@ import (
 )
 
 // Lease represents an admitted quota reservation for a multi-request job.
-type Lease[T Tier] struct {
-	pool  *Pool[T]
-	inner *lease.Lease[T]
+type Lease[T Tier, K comparable] struct {
+	pool  *Pool[T, K]
+	inner *lease.Lease[T, K]
 }
 
 // Do executes a request through the lease with capacity-gated failover.
-func (l *Lease[T]) Do(
+func (l *Lease[T, K]) Do(
 	ctx context.Context, fn RequestFunc,
 ) (*Response, error) {
 	ctxCall, cancelCall := context.WithCancelCause(ctx)
@@ -28,17 +28,19 @@ func (l *Lease[T]) Do(
 	})
 	defer stopWatch()
 
+	tag := l.inner.Tag()
 	inProfile := l.inner.ConsumeInProfile()
 	mapTriedToUsed := make(map[string]struct{}, l.pool.maxAttempts)
 	var failovers uint8
 
 	for attempt := range l.pool.maxAttempts {
-		if !l.pool.nodes.HasHealthyExcluding(mapTriedToUsed) {
+		if !l.pool.nodes.HasHealthyExcluding(tag, mapTriedToUsed) {
 			return nil, ErrNoHealthyNodes
 		}
 
-		handle, err := l.pool.scheduler.Acquire(ctxCall, dispatch.Request[T]{
+		handle, err := l.pool.scheduler.Acquire(ctxCall, dispatch.Request[T, K]{
 			Tier:      l.inner.Tier(),
+			Tag:       tag,
 			InProfile: inProfile || attempt > 1,
 			Deadline:  l.inner.Deadline(),
 			Exclude:   mapTriedToUsed,
@@ -102,14 +104,15 @@ func (l *Lease[T]) Do(
 }
 
 // Adjust updates the remaining request count with sunk-cost protection.
-func (l *Lease[T]) Adjust(remaining uint32) error {
+func (l *Lease[T, K]) Adjust(remaining uint32) error {
 	return l.inner.Adjust(remaining)
 }
 
 // Renew atomically rolls the lease into spec without releasing its slot.
-func (l *Lease[T]) Renew(spec LeaseSpec[T]) error {
-	return l.inner.Renew(lease.Spec[T]{
+func (l *Lease[T, K]) Renew(spec LeaseSpec[T, K]) error {
+	return l.inner.Renew(lease.Spec[T, K]{
 		Tier:              spec.Tier,
+		Tag:               spec.Tag,
 		EstimatedRequests: spec.EstimatedRequests,
 		Deadline:          spec.Deadline,
 		MaxWait:           spec.MaxWait,
@@ -117,11 +120,11 @@ func (l *Lease[T]) Renew(spec LeaseSpec[T]) error {
 }
 
 // Context returns the lease context cancelled when shed or closed.
-func (l *Lease[T]) Context() context.Context {
+func (l *Lease[T, K]) Context() context.Context {
 	return l.inner.Context()
 }
 
 // Close releases the lease reservation and wakes waiting acquisitions.
-func (l *Lease[T]) Close() {
+func (l *Lease[T, K]) Close() {
 	l.inner.Close()
 }

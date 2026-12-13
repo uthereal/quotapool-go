@@ -8,12 +8,12 @@ import (
 )
 
 // Scheduler dispatches requests in two-band priority and EDF order.
-type Scheduler[T ~int, H any] struct {
-	acquire AcquireFunc[H]
+type Scheduler[T ~int, K comparable, H any] struct {
+	acquire AcquireFunc[H, K]
 	nowFn   func() time.Time
 
 	mu       sync.Mutex
-	queue    itemHeap[T, H]
+	queue    itemHeap[T, K, H]
 	nextSeq  uint64
 	closed   bool
 	wakeCh   chan struct{}
@@ -22,9 +22,9 @@ type Scheduler[T ~int, H any] struct {
 }
 
 // queuedItem represents a pending Acquire call waiting in the priority heap.
-type queuedItem[T ~int, H any] struct {
+type queuedItem[T ~int, K comparable, H any] struct {
 	ctx   context.Context
-	req   Request[T]
+	req   Request[T, K]
 	seq   uint64
 	index int
 	done  chan dispatchResult[H]
@@ -37,13 +37,13 @@ type dispatchResult[H any] struct {
 }
 
 // itemHeap implements container/heap.Interface for queuedItem pointers.
-type itemHeap[T ~int, H any] []*queuedItem[T, H]
+type itemHeap[T ~int, K comparable, H any] []*queuedItem[T, K, H]
 
 // New constructs and starts a Scheduler backed by acquire.
-func New[T ~int, H any](
-	acquire AcquireFunc[H], opts ...Option[T, H],
-) *Scheduler[T, H] {
-	s := &Scheduler[T, H]{
+func New[T ~int, K comparable, H any](
+	acquire AcquireFunc[H, K], opts ...Option[T, K, H],
+) *Scheduler[T, K, H] {
+	s := &Scheduler[T, K, H]{
 		acquire:  acquire,
 		nowFn:    time.Now,
 		wakeCh:   make(chan struct{}, 1),
@@ -58,8 +58,8 @@ func New[T ~int, H any](
 }
 
 // Acquire enqueues req and waits until a handle is granted or ctx ends.
-func (s *Scheduler[T, H]) Acquire(
-	ctx context.Context, req Request[T],
+func (s *Scheduler[T, K, H]) Acquire(
+	ctx context.Context, req Request[T, K],
 ) (H, error) {
 	var zero H
 	err := ctx.Err()
@@ -74,7 +74,7 @@ func (s *Scheduler[T, H]) Acquire(
 	}
 
 	s.nextSeq++
-	item := &queuedItem[T, H]{
+	item := &queuedItem[T, K, H]{
 		ctx:   ctx,
 		req:   req,
 		seq:   s.nextSeq,
@@ -106,7 +106,7 @@ func (s *Scheduler[T, H]) Acquire(
 }
 
 // Notify wakes the background drain loop without blocking.
-func (s *Scheduler[T, H]) Notify() {
+func (s *Scheduler[T, K, H]) Notify() {
 	select {
 	case s.wakeCh <- struct{}{}:
 	default:
@@ -114,7 +114,7 @@ func (s *Scheduler[T, H]) Notify() {
 }
 
 // Close shuts down the scheduler and rejects all pending Acquire calls.
-func (s *Scheduler[T, H]) Close() {
+func (s *Scheduler[T, K, H]) Close() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -122,7 +122,7 @@ func (s *Scheduler[T, H]) Close() {
 	}
 	s.closed = true
 	for len(s.queue) > 0 {
-		item := heap.Pop(&s.queue).(*queuedItem[T, H])
+		item := heap.Pop(&s.queue).(*queuedItem[T, K, H])
 		item.done <- dispatchResult[H]{err: ErrClosed}
 	}
 	s.mu.Unlock()
@@ -132,7 +132,7 @@ func (s *Scheduler[T, H]) Close() {
 }
 
 // run executes the single-timer non-spinning dispatch loop.
-func (s *Scheduler[T, H]) run() {
+func (s *Scheduler[T, K, H]) run() {
 	defer close(s.loopDone)
 
 	var timer *time.Timer
@@ -174,7 +174,7 @@ func (s *Scheduler[T, H]) run() {
 }
 
 // drain pops items in priority order, dispatching any with a ready resource.
-func (s *Scheduler[T, H]) drain() time.Time {
+func (s *Scheduler[T, K, H]) drain() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -183,17 +183,19 @@ func (s *Scheduler[T, H]) drain() time.Time {
 	}
 
 	now := s.nowFn()
-	var deferred []*queuedItem[T, H]
+	var deferred []*queuedItem[T, K, H]
 	var earliestNext time.Time
 
 	for len(s.queue) > 0 {
-		item := heap.Pop(&s.queue).(*queuedItem[T, H])
+		item := heap.Pop(&s.queue).(*queuedItem[T, K, H])
 		if item.ctx.Err() != nil {
 			item.done <- dispatchResult[H]{err: context.Cause(item.ctx)}
 			continue
 		}
 
-		handle, nextReady, acquired := s.acquire(now, item.req.Exclude)
+		handle, nextReady, acquired := s.acquire(
+			now, item.req.Tag, item.req.Exclude,
+		)
 		if acquired {
 			item.done <- dispatchResult[H]{handle: handle}
 			continue
@@ -213,31 +215,31 @@ func (s *Scheduler[T, H]) drain() time.Time {
 }
 
 // Len returns the number of queued items in the heap.
-func (h itemHeap[T, H]) Len() int {
+func (h itemHeap[T, K, H]) Len() int {
 	return len(h)
 }
 
 // Less reports whether item i sorts before item j.
-func (h itemHeap[T, H]) Less(i int, j int) bool {
+func (h itemHeap[T, K, H]) Less(i int, j int) bool {
 	return compareItems(h[i], h[j])
 }
 
 // Swap exchanges items i and j and updates their tracked heap indices.
-func (h itemHeap[T, H]) Swap(i int, j int) {
+func (h itemHeap[T, K, H]) Swap(i int, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].index = i
 	h[j].index = j
 }
 
 // Push appends x to the heap slice and records its index.
-func (h *itemHeap[T, H]) Push(x any) {
-	item := x.(*queuedItem[T, H])
+func (h *itemHeap[T, K, H]) Push(x any) {
+	item := x.(*queuedItem[T, K, H])
 	item.index = len(*h)
 	*h = append(*h, item)
 }
 
 // Pop removes and returns the last item in the heap slice.
-func (h *itemHeap[T, H]) Pop() any {
+func (h *itemHeap[T, K, H]) Pop() any {
 	old := *h
 	n := len(old)
 	item := old[n-1]
@@ -248,8 +250,8 @@ func (h *itemHeap[T, H]) Pop() any {
 }
 
 // compareItems orders requests by inProfile, tier ascending, then EDF.
-func compareItems[T ~int, H any](
-	a *queuedItem[T, H], b *queuedItem[T, H],
+func compareItems[T ~int, K comparable, H any](
+	a *queuedItem[T, K, H], b *queuedItem[T, K, H],
 ) bool {
 	if a.req.InProfile != b.req.InProfile {
 		return a.req.InProfile

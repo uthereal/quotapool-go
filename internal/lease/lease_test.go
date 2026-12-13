@@ -14,18 +14,24 @@ import (
 
 func TestManagerAdmissionHeadroomAndPreemption(t *testing.T) {
 	now := time.Unix(1000, 0)
-	mgr := lease.NewManager[int](
-		func(time.Time) float64 { return 5.0 },
-		lease.WithTierHeadroom[int](1, 1.0),
-		lease.WithTierHeadroom[int](2, 2.0),
-		lease.WithNowFunc[int](func() time.Time { return now }),
+	mgr := lease.NewManager[int, string](
+		func(time.Time, string) lease.TagCapacity {
+			return lease.TagCapacity{
+				TotalNodes:   5,
+				AliveNodes:   5,
+				EffectiveRPS: 5.0,
+			}
+		},
+		lease.WithTierHeadroom[int, string](1, 1.0),
+		lease.WithTierHeadroom[int, string](2, 2.0),
+		lease.WithNowFunc[int, string](func() time.Time { return now }),
 	)
 	defer mgr.Close()
 
 	ctx := context.Background()
 
 	// Tier 2 needs 2.0 headroom -> max available is 3.0.
-	l2, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l2, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              2,
 		EstimatedRequests: 30,
 		Deadline:          now.Add(10 * time.Second),
@@ -34,7 +40,7 @@ func TestManagerAdmissionHeadroomAndPreemption(t *testing.T) {
 	defer l2.Close()
 
 	// Another tier 2 job requesting 1.0 RPS must fail (3.0+1.0 > 5.0-2.0).
-	_, err = mgr.Acquire(ctx, lease.Spec[int]{
+	_, err = mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              2,
 		EstimatedRequests: 10,
 		Deadline:          now.Add(10 * time.Second),
@@ -42,7 +48,7 @@ func TestManagerAdmissionHeadroomAndPreemption(t *testing.T) {
 	require.ErrorIs(t, err, lease.ErrCapacityInsufficient)
 
 	// Top tier (0) requesting 3.0 RPS preempts tier 2 to fit in 5.0 RPS.
-	l0, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l0, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              0,
 		EstimatedRequests: 30,
 		Deadline:          now.Add(10 * time.Second),
@@ -55,17 +61,22 @@ func TestManagerAdmissionHeadroomAndPreemption(t *testing.T) {
 
 func TestManagerAdjustSunkCostAndRenew(t *testing.T) {
 	now := time.Unix(1000, 0)
-	mgr := lease.NewManager[int](
-		func(time.Time) float64 { return 4.0 },
-		lease.WithTierHeadroom[int](1, 1.0),
-		lease.WithNowFunc[int](func() time.Time { return now }),
+	mgr := lease.NewManager[int, string](
+		func(time.Time, string) lease.TagCapacity {
+			return lease.TagCapacity{
+				TotalNodes:   4,
+				AliveNodes:   4,
+				EffectiveRPS: 4.0,
+			}
+		},
+		lease.WithTierHeadroom[int, string](1, 1.0),
+		lease.WithNowFunc[int, string](func() time.Time { return now }),
 	)
 	defer mgr.Close()
 
 	ctx := context.Background()
 
-	// Admit tier 1 (2.0 RPS) and tier 2 (2.0 RPS? No, tier 2 has 0 headroom).
-	l1, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l1, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 20,
 		Deadline:          now.Add(10 * time.Second),
@@ -73,7 +84,7 @@ func TestManagerAdjustSunkCostAndRenew(t *testing.T) {
 	require.NoError(t, err)
 	defer l1.Close()
 
-	l2, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l2, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              2,
 		EstimatedRequests: 20,
 		Deadline:          now.Add(10 * time.Second),
@@ -87,7 +98,7 @@ func TestManagerAdjustSunkCostAndRenew(t *testing.T) {
 	require.ErrorIs(t, context.Cause(l2.Context()), lease.ErrShedPreempted)
 
 	// Renew l1 atomically for a new window within headroom (3.0 <= 4.0-1.0).
-	err = l1.Renew(lease.Spec[int]{
+	err = l1.Renew(lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 30,
 		Deadline:          now.Add(10 * time.Second),
@@ -96,10 +107,13 @@ func TestManagerAdjustSunkCostAndRenew(t *testing.T) {
 	committed, _ := mgr.Stats()
 	assert.InDelta(t, 3.0, committed, 0.001)
 
-	err = l1.Renew(lease.Spec[int]{Tier: 1, EstimatedRequests: 10})
+	err = l1.Renew(lease.Spec[int, string]{Tier: 1, EstimatedRequests: 10})
 	require.ErrorIs(t, err, lease.ErrInvalidDeadline)
 
-	_, err = mgr.Acquire(ctx, lease.Spec[int]{Tier: 1, EstimatedRequests: 10})
+	_, err = mgr.Acquire(ctx, lease.Spec[int, string]{
+		Tier:              1,
+		EstimatedRequests: 10,
+	})
 	require.ErrorIs(t, err, lease.ErrInvalidDeadline)
 }
 
@@ -108,15 +122,22 @@ func TestManagerRebalanceShedsHighestTierAndMostRemaining(t *testing.T) {
 	var capRPS atomic.Int64
 	capRPS.Store(6)
 
-	mgr := lease.NewManager[int](
-		func(time.Time) float64 { return float64(capRPS.Load()) },
-		lease.WithNowFunc[int](func() time.Time { return now }),
+	mgr := lease.NewManager[int, string](
+		func(time.Time, string) lease.TagCapacity {
+			v := int(capRPS.Load())
+			return lease.TagCapacity{
+				TotalNodes:   6,
+				AliveNodes:   v,
+				EffectiveRPS: float64(v),
+			}
+		},
+		lease.WithNowFunc[int, string](func() time.Time { return now }),
 	)
 	defer mgr.Close()
 
 	ctx := context.Background()
 
-	l0, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l0, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              0,
 		EstimatedRequests: 20,
 		Deadline:          now.Add(10 * time.Second),
@@ -124,7 +145,7 @@ func TestManagerRebalanceShedsHighestTierAndMostRemaining(t *testing.T) {
 	require.NoError(t, err)
 	defer l0.Close()
 
-	l1AlmostDone, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l1AlmostDone, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 10,
 		Deadline:          now.Add(10 * time.Second),
@@ -132,7 +153,7 @@ func TestManagerRebalanceShedsHighestTierAndMostRemaining(t *testing.T) {
 	require.NoError(t, err)
 	defer l1AlmostDone.Close()
 
-	l1JustStarted, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l1JustStarted, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 30,
 		Deadline:          now.Add(10 * time.Second),
@@ -154,14 +175,20 @@ func TestManagerRebalanceShedsHighestTierAndMostRemaining(t *testing.T) {
 
 func TestManagerWaitlistWakesOnRelease(t *testing.T) {
 	now := time.Unix(1000, 0)
-	mgr := lease.NewManager[int](
-		func(time.Time) float64 { return 2.0 },
-		lease.WithNowFunc[int](func() time.Time { return now }),
+	mgr := lease.NewManager[int, string](
+		func(time.Time, string) lease.TagCapacity {
+			return lease.TagCapacity{
+				TotalNodes:   2,
+				AliveNodes:   2,
+				EffectiveRPS: 2.0,
+			}
+		},
+		lease.WithNowFunc[int, string](func() time.Time { return now }),
 	)
 	defer mgr.Close()
 
 	ctx := context.Background()
-	l1, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l1, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 20,
 		Deadline:          now.Add(10 * time.Second),
@@ -173,7 +200,7 @@ func TestManagerWaitlistWakesOnRelease(t *testing.T) {
 		l1.Close()
 	}()
 
-	l2, err := mgr.Acquire(ctx, lease.Spec[int]{
+	l2, err := mgr.Acquire(ctx, lease.Spec[int, string]{
 		Tier:              1,
 		EstimatedRequests: 20,
 		Deadline:          now.Add(10 * time.Second),
@@ -185,4 +212,74 @@ func TestManagerWaitlistWakesOnRelease(t *testing.T) {
 	committed, active := mgr.Stats()
 	assert.InDelta(t, 2.0, committed, 0.001)
 	assert.Equal(t, 1, active)
+}
+
+func TestManagerTagAdmissionAndHealthWait(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var globalAlive atomic.Int64
+	globalAlive.Store(0)
+
+	mgr := lease.NewManager[int, string](
+		func(_ time.Time, tag string) lease.TagCapacity {
+			switch tag {
+			case "missing":
+				return lease.TagCapacity{}
+			case "global":
+				alive := int(globalAlive.Load())
+				return lease.TagCapacity{
+					TotalNodes:   1,
+					AliveNodes:   alive,
+					EffectiveRPS: float64(alive),
+				}
+			default:
+				return lease.TagCapacity{
+					TotalNodes:   1,
+					AliveNodes:   1,
+					EffectiveRPS: 1.0,
+				}
+			}
+		},
+		lease.WithNowFunc[int, string](func() time.Time { return now }),
+	)
+	defer mgr.Close()
+
+	ctx := context.Background()
+
+	// Zero total nodes for tag must immediately return ErrNoHealthyNodes
+	// even when MaxWait is positive.
+	_, err := mgr.Acquire(ctx, lease.Spec[int, string]{
+		Tier:              0,
+		Tag:               "missing",
+		EstimatedRequests: 5,
+		Deadline:          now.Add(10 * time.Second),
+		MaxWait:           500 * time.Millisecond,
+	})
+	require.ErrorIs(t, err, lease.ErrNoHealthyNodes)
+
+	// Zero alive nodes with MaxWait == 0 returns ErrNoHealthyNodes.
+	_, err = mgr.Acquire(ctx, lease.Spec[int, string]{
+		Tier:              0,
+		Tag:               "global",
+		EstimatedRequests: 5,
+		Deadline:          now.Add(10 * time.Second),
+	})
+	require.ErrorIs(t, err, lease.ErrNoHealthyNodes)
+
+	// Zero alive nodes with MaxWait > 0 waits until node recovers.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		globalAlive.Store(1)
+		mgr.Rebalance()
+	}()
+
+	l, err := mgr.Acquire(ctx, lease.Spec[int, string]{
+		Tier:              0,
+		Tag:               "global",
+		EstimatedRequests: 5,
+		Deadline:          now.Add(10 * time.Second),
+		MaxWait:           500 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "global", l.Tag())
+	l.Close()
 }
