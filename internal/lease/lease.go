@@ -4,35 +4,34 @@ import (
 	"context"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
 )
 
 // Manager controls tiered lease admission, waitlist wakeup, and shedding.
-type Manager[T ~int] struct {
-	capacityFn        func(now time.Time) float64
+type Manager[T ~int, K comparable] struct {
+	capacityFn        CapacityFunc[K]
+	overlapFn         OverlapFunc[K]
 	mapTierToHeadroom map[T]float64
 	nowFn             func() time.Time
 
 	mu           sync.Mutex
 	nextID       uint64
-	mapIDToLease map[uint64]*Lease[T]
-	waitlist     []*waiter[T]
+	mapIDToLease map[uint64]*Lease[T, K]
+	waitlist     []*waiter[T, K]
 	closed       bool
 }
 
 // Lease represents an admitted quota reservation for a multi-request job.
-type Lease[T ~int] struct {
-	id        uint64
-	manager   *Manager[T]
-	ctx       context.Context
-	cancel    context.CancelCauseFunc
-	tier      T
-	remaining atomic.Uint32
-
-	mu           sync.Mutex
+type Lease[T ~int, K comparable] struct {
+	id           uint64
+	manager      *Manager[T, K]
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	tier         T
+	tag          K
+	remaining    uint32
 	deadline     time.Time
 	reservedRate float64
 	inProfileLim *rate.Limiter
@@ -40,20 +39,21 @@ type Lease[T ~int] struct {
 }
 
 // waiter holds a pending Acquire request blocked on capacity availability.
-type waiter[T ~int] struct {
-	spec  Spec[T]
-	ready chan *Lease[T]
+type waiter[T ~int, K comparable] struct {
+	spec  Spec[T, K]
+	ready chan *Lease[T, K]
 }
 
 // NewManager constructs a Manager backed by capacityFn and options.
-func NewManager[T ~int](
-	capacityFn func(now time.Time) float64, opts ...Option[T],
-) *Manager[T] {
-	m := &Manager[T]{
+func NewManager[T ~int, K comparable](
+	capacityFn CapacityFunc[K], opts ...Option[T, K],
+) *Manager[T, K] {
+	m := &Manager[T, K]{
 		capacityFn:        capacityFn,
+		overlapFn:         defaultOverlap[K],
 		mapTierToHeadroom: make(map[T]float64),
 		nowFn:             time.Now,
-		mapIDToLease:      make(map[uint64]*Lease[T]),
+		mapIDToLease:      make(map[uint64]*Lease[T, K]),
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -62,9 +62,12 @@ func NewManager[T ~int](
 }
 
 // Acquire reserves rate capacity for spec or waits up to spec.MaxWait.
-func (m *Manager[T]) Acquire(
-	ctx context.Context, spec Spec[T],
-) (*Lease[T], error) {
+func (m *Manager[T, K]) Acquire(
+	ctx context.Context, spec Spec[T, K],
+) (*Lease[T, K], error) {
+	if spec.Deadline.IsZero() {
+		return nil, ErrInvalidDeadline
+	}
 	err := ctx.Err()
 	if err != nil {
 		return nil, err
@@ -77,21 +80,32 @@ func (m *Manager[T]) Acquire(
 	}
 
 	now := m.nowFn()
-	need := requiredRate(spec.EstimatedRequests, spec.Deadline, now)
-	admitted, ok := m.tryAdmitLocked(spec, need, now)
-	if ok {
+	capInfo := m.capacityFn(now, spec.Tag)
+	if capInfo.TotalNodes == 0 {
 		m.mu.Unlock()
-		return admitted, nil
+		return nil, ErrNoHealthyNodes
+	}
+
+	if capInfo.AliveNodes > 0 {
+		need := requiredRate(spec.EstimatedRequests, spec.Deadline, now)
+		admitted, ok := m.tryAdmitLocked(spec, need, capInfo)
+		if ok {
+			m.mu.Unlock()
+			return admitted, nil
+		}
 	}
 
 	if spec.MaxWait <= 0 {
 		m.mu.Unlock()
+		if capInfo.AliveNodes == 0 {
+			return nil, ErrNoHealthyNodes
+		}
 		return nil, ErrCapacityInsufficient
 	}
 
-	w := &waiter[T]{
+	w := &waiter[T, K]{
 		spec:  spec,
-		ready: make(chan *Lease[T], 1),
+		ready: make(chan *Lease[T, K], 1),
 	}
 	m.waitlist = append(m.waitlist, w)
 	m.sortWaitlistLocked()
@@ -131,7 +145,7 @@ func (m *Manager[T]) Acquire(
 }
 
 // Rebalance sheds excess lower-tier leases on drops or wakes waiters on gains.
-func (m *Manager[T]) Rebalance() {
+func (m *Manager[T, K]) Rebalance() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -140,50 +154,56 @@ func (m *Manager[T]) Rebalance() {
 	}
 
 	now := m.nowFn()
-	capRPS := m.capacityFn(now)
-
-	var active []*Lease[T]
-	var committed float64
+	var active []*Lease[T, K]
 	for _, l := range m.mapIDToLease {
-		l.mu.Lock()
 		if !l.closed {
-			rateNeed := requiredRate(l.remaining.Load(), l.deadline, now)
+			rateNeed := requiredRate(l.remaining, l.deadline, now)
 			l.setReservedRateLocked(rateNeed)
-			committed += l.reservedRate
 			active = append(active, l)
 		}
-		l.mu.Unlock()
 	}
 
-	if committed <= capRPS {
-		m.wakeWaitlistLocked(now)
-		return
-	}
-
-	// Shed highest numeric tier first, then most remaining work first.
-	slices.SortFunc(active, compareShedOrder[T])
-	for _, l := range active {
-		if committed <= capRPS {
-			break
+	slices.SortFunc(active, func(a *Lease[T, K], b *Lease[T, K]) int {
+		if a.id < b.id {
+			return -1
 		}
-		l.mu.Lock()
-		committed -= l.reservedRate
-		l.closed = true
-		l.mu.Unlock()
-		delete(m.mapIDToLease, l.id)
-		l.cancel(ErrShedCapacityDrop)
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+
+	mapTagToSeen := make(map[K]struct{}, len(active))
+	var tags []K
+	for _, l := range active {
+		_, seen := mapTagToSeen[l.tag]
+		if !seen {
+			mapTagToSeen[l.tag] = struct{}{}
+			tags = append(tags, l.tag)
+		}
 	}
+
+	for _, tag := range tags {
+		m.rebalanceTagLocked(now, tag)
+	}
+	m.wakeWaitlistLocked(now)
 }
 
 // Stats returns the total committed RPS and count of active leases.
-func (m *Manager[T]) Stats() (float64, int) {
+func (m *Manager[T, K]) Stats() (float64, int) {
+	var zero K
+	return m.StatsForTag(zero)
+}
+
+// StatsForTag returns committed RPS and active lease count overlapping tag.
+func (m *Manager[T, K]) StatsForTag(tag K) (float64, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.committedRateLocked(), len(m.mapIDToLease)
+	return m.committedStatsLocked(tag)
 }
 
 // Close cancels all active leases and rejects all waiting acquisitions.
-func (m *Manager[T]) Close() {
+func (m *Manager[T, K]) Close() {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -191,11 +211,9 @@ func (m *Manager[T]) Close() {
 	}
 	m.closed = true
 
-	active := make([]*Lease[T], 0, len(m.mapIDToLease))
+	active := make([]*Lease[T, K], 0, len(m.mapIDToLease))
 	for id, l := range m.mapIDToLease {
-		l.mu.Lock()
 		l.closed = true
-		l.mu.Unlock()
 		active = append(active, l)
 		delete(m.mapIDToLease, id)
 	}
@@ -213,31 +231,31 @@ func (m *Manager[T]) Close() {
 }
 
 // Context returns the lease context cancelled on shed or Close.
-func (l *Lease[T]) Context() context.Context {
+func (l *Lease[T, K]) Context() context.Context {
 	return l.ctx
 }
 
 // Tier returns the priority tier assigned to the lease.
-func (l *Lease[T]) Tier() T {
+func (l *Lease[T, K]) Tier() T {
 	return l.tier
 }
 
+// Tag returns the capability tag assigned to the lease.
+func (l *Lease[T, K]) Tag() K {
+	return l.tag
+}
+
 // Deadline returns the current completion deadline for the lease.
-func (l *Lease[T]) Deadline() time.Time {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *Lease[T, K]) Deadline() time.Time {
+	l.manager.mu.Lock()
+	defer l.manager.mu.Unlock()
 	return l.deadline
 }
 
-// Remaining returns the estimated remaining request count for the lease.
-func (l *Lease[T]) Remaining() uint32 {
-	return l.remaining.Load()
-}
-
 // ConsumeInProfile reports whether the next request fits in guaranteed pace.
-func (l *Lease[T]) ConsumeInProfile() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+func (l *Lease[T, K]) ConsumeInProfile() bool {
+	l.manager.mu.Lock()
+	defer l.manager.mu.Unlock()
 	if l.inProfileLim == nil {
 		return false
 	}
@@ -245,20 +263,16 @@ func (l *Lease[T]) ConsumeInProfile() bool {
 }
 
 // RecordSuccess decrements the remaining request counter without underflow.
-func (l *Lease[T]) RecordSuccess() {
-	for {
-		cur := l.remaining.Load()
-		if cur == 0 {
-			return
-		}
-		if l.remaining.CompareAndSwap(cur, cur-1) {
-			return
-		}
+func (l *Lease[T, K]) RecordSuccess() {
+	l.manager.mu.Lock()
+	defer l.manager.mu.Unlock()
+	if l.remaining > 0 {
+		l.remaining--
 	}
 }
 
 // Adjust updates remaining requests with sunk-cost protection.
-func (l *Lease[T]) Adjust(remaining uint32) error {
+func (l *Lease[T, K]) Adjust(remaining uint32) error {
 	m := l.manager
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -269,48 +283,47 @@ func (l *Lease[T]) Adjust(remaining uint32) error {
 	}
 
 	now := m.nowFn()
-	l.mu.Lock()
-	deadline := l.deadline
-	oldRate := l.reservedRate
-	l.mu.Unlock()
-
-	newRate := requiredRate(remaining, deadline, now)
-	delta := newRate - oldRate
+	newRate := requiredRate(remaining, l.deadline, now)
+	delta := newRate - l.reservedRate
 
 	if delta <= 0 {
-		l.remaining.Store(remaining)
-		l.mu.Lock()
+		l.remaining = remaining
 		l.setReservedRateLocked(newRate)
-		l.mu.Unlock()
 		m.wakeWaitlistLocked(now)
 		return nil
 	}
 
-	capRPS := m.capacityFn(now)
-	committed := m.committedRateLocked()
+	capInfo := m.capacityFn(now, l.tag)
+	if capInfo.AliveNodes == 0 {
+		return ErrNoHealthyNodes
+	}
+	capRPS := capInfo.EffectiveRPS
+	committed := m.committedRateLocked(l.tag)
 	if committed+delta <= capRPS {
-		l.remaining.Store(remaining)
-		l.mu.Lock()
+		l.remaining = remaining
 		l.setReservedRateLocked(newRate)
-		l.mu.Unlock()
 		return nil
 	}
 
 	deficit := (committed + delta) - capRPS
-	preempted := m.shedLowerTiersLocked(l.tier, deficit, ErrShedPreempted)
+	preempted := m.shedLowerTiersLocked(
+		l.tag, l.tier, deficit, ErrShedPreempted,
+	)
 	if !preempted {
 		return ErrCapacityInsufficient
 	}
 
-	l.remaining.Store(remaining)
-	l.mu.Lock()
+	l.remaining = remaining
 	l.setReservedRateLocked(newRate)
-	l.mu.Unlock()
 	return nil
 }
 
 // Renew atomically rolls the lease into a new cycle without releasing its slot.
-func (l *Lease[T]) Renew(spec Spec[T]) error {
+func (l *Lease[T, K]) Renew(spec Spec[T, K]) error {
+	if spec.Deadline.IsZero() {
+		return ErrInvalidDeadline
+	}
+
 	m := l.manager
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -321,16 +334,15 @@ func (l *Lease[T]) Renew(spec Spec[T]) error {
 	}
 
 	now := m.nowFn()
+	capInfo := m.capacityFn(now, l.tag)
+	if capInfo.AliveNodes == 0 {
+		return ErrNoHealthyNodes
+	}
 	newRate := requiredRate(spec.EstimatedRequests, spec.Deadline, now)
-
-	l.mu.Lock()
-	oldRate := l.reservedRate
-	l.mu.Unlock()
-
-	delta := newRate - oldRate
-	capRPS := m.capacityFn(now)
+	delta := newRate - l.reservedRate
+	capRPS := capInfo.EffectiveRPS
 	headroom := m.mapTierToHeadroom[l.tier]
-	committed := m.committedRateLocked()
+	committed := m.committedRateLocked(l.tag)
 
 	if committed+delta > capRPS-headroom {
 		if l.tier != 0 {
@@ -338,18 +350,18 @@ func (l *Lease[T]) Renew(spec Spec[T]) error {
 		}
 		deficit := (committed + delta) - capRPS
 		if deficit > 0 {
-			ok := m.shedLowerTiersLocked(l.tier, deficit, ErrShedPreempted)
+			ok := m.shedLowerTiersLocked(
+				l.tag, l.tier, deficit, ErrShedPreempted,
+			)
 			if !ok {
 				return ErrCapacityInsufficient
 			}
 		}
 	}
 
-	l.remaining.Store(spec.EstimatedRequests)
-	l.mu.Lock()
+	l.remaining = spec.EstimatedRequests
 	l.deadline = spec.Deadline
 	l.setReservedRateLocked(newRate)
-	l.mu.Unlock()
 
 	if delta < 0 {
 		m.wakeWaitlistLocked(now)
@@ -358,19 +370,14 @@ func (l *Lease[T]) Renew(spec Spec[T]) error {
 }
 
 // Close releases the lease reservation and wakes waiting acquisitions.
-func (l *Lease[T]) Close() {
+func (l *Lease[T, K]) Close() {
 	m := l.manager
 	m.mu.Lock()
-	l.mu.Lock()
-	alreadyClosed := l.closed
-	l.closed = true
-	l.mu.Unlock()
-
-	if alreadyClosed {
+	if l.closed {
 		m.mu.Unlock()
 		return
 	}
-
+	l.closed = true
 	delete(m.mapIDToLease, l.id)
 	m.wakeWaitlistLocked(m.nowFn())
 	m.mu.Unlock()
@@ -378,13 +385,42 @@ func (l *Lease[T]) Close() {
 	l.cancel(nil)
 }
 
+// rebalanceTagLocked sheds overlapping leases exceeding capRPS for tag.
+func (m *Manager[T, K]) rebalanceTagLocked(now time.Time, tag K) {
+	capRPS := m.capacityFn(now, tag).EffectiveRPS
+	var overlapping []*Lease[T, K]
+	var committed float64
+	for _, l := range m.mapIDToLease {
+		if l.closed || !m.tagsOverlap(tag, l.tag) {
+			continue
+		}
+		committed += l.reservedRate
+		overlapping = append(overlapping, l)
+	}
+	if committed <= capRPS {
+		return
+	}
+
+	// Shed highest numeric tier first, then most remaining work first.
+	slices.SortFunc(overlapping, compareShedOrder[T, K])
+	for _, l := range overlapping {
+		if committed <= capRPS {
+			break
+		}
+		committed -= l.reservedRate
+		l.closed = true
+		delete(m.mapIDToLease, l.id)
+		l.cancel(ErrShedCapacityDrop)
+	}
+}
+
 // tryAdmitLocked admits spec if headroom permits or top-tier preemption fits.
-func (m *Manager[T]) tryAdmitLocked(
-	spec Spec[T], need float64, now time.Time,
-) (*Lease[T], bool) {
-	capRPS := m.capacityFn(now)
+func (m *Manager[T, K]) tryAdmitLocked(
+	spec Spec[T, K], need float64, capInfo TagCapacity,
+) (*Lease[T, K], bool) {
+	capRPS := capInfo.EffectiveRPS
 	headroom := m.mapTierToHeadroom[spec.Tier]
-	committed := m.committedRateLocked()
+	committed := m.committedRateLocked(spec.Tag)
 
 	if committed+need <= capRPS-headroom {
 		return m.createLeaseLocked(spec, need), true
@@ -392,7 +428,10 @@ func (m *Manager[T]) tryAdmitLocked(
 
 	if spec.Tier == 0 && need <= capRPS {
 		deficit := (committed + need) - capRPS
-		if m.shedLowerTiersLocked(spec.Tier, deficit, ErrShedPreempted) {
+		preempted := m.shedLowerTiersLocked(
+			spec.Tag, spec.Tier, deficit, ErrShedPreempted,
+		)
+		if preempted {
 			return m.createLeaseLocked(spec, need), true
 		}
 	}
@@ -400,62 +439,58 @@ func (m *Manager[T]) tryAdmitLocked(
 }
 
 // createLeaseLocked instantiates and registers a new active Lease.
-func (m *Manager[T]) createLeaseLocked(
-	spec Spec[T], need float64,
-) *Lease[T] {
+func (m *Manager[T, K]) createLeaseLocked(
+	spec Spec[T, K], need float64,
+) *Lease[T, K] {
 	m.nextID++
 	ctxLease, cancelLease := context.WithCancelCause(context.Background())
 
-	l := &Lease[T]{
-		id:       m.nextID,
-		manager:  m,
-		ctx:      ctxLease,
-		cancel:   cancelLease,
-		tier:     spec.Tier,
-		deadline: spec.Deadline,
+	l := &Lease[T, K]{
+		id:        m.nextID,
+		manager:   m,
+		ctx:       ctxLease,
+		cancel:    cancelLease,
+		tier:      spec.Tier,
+		tag:       spec.Tag,
+		remaining: spec.EstimatedRequests,
+		deadline:  spec.Deadline,
 	}
-	l.remaining.Store(spec.EstimatedRequests)
 	l.setReservedRateLocked(need)
 
 	m.mapIDToLease[l.id] = l
 	return l
 }
 
-// shedLowerTiersLocked cancels active leases strictly below tier until deficit
-// is reclaimed.
-func (m *Manager[T]) shedLowerTiersLocked(
-	tier T, deficit float64, cause error,
+// shedLowerTiersLocked cancels active leases overlapping tag strictly below
+// tier until deficit is reclaimed.
+func (m *Manager[T, K]) shedLowerTiersLocked(
+	tag K, tier T, deficit float64, cause error,
 ) bool {
 	if deficit <= 0 {
 		return true
 	}
 
-	var candidates []*Lease[T]
+	var candidates []*Lease[T, K]
 	var available float64
 	for _, l := range m.mapIDToLease {
-		l.mu.Lock()
-		eligible := !l.closed && l.tier > tier
-		if eligible {
+		if !l.closed && l.tier > tier && m.tagsOverlap(tag, l.tag) {
 			available += l.reservedRate
 			candidates = append(candidates, l)
 		}
-		l.mu.Unlock()
 	}
 	if available < deficit {
 		return false
 	}
 
-	slices.SortFunc(candidates, compareShedOrder[T])
+	slices.SortFunc(candidates, compareShedOrder[T, K])
 
 	var reclaimed float64
 	for _, c := range candidates {
 		if reclaimed >= deficit {
 			break
 		}
-		c.mu.Lock()
 		reclaimed += c.reservedRate
 		c.closed = true
-		c.mu.Unlock()
 		delete(m.mapIDToLease, c.id)
 		c.cancel(cause)
 	}
@@ -463,15 +498,20 @@ func (m *Manager[T]) shedLowerTiersLocked(
 }
 
 // wakeWaitlistLocked admits any waiting requests that now fit in capacity.
-func (m *Manager[T]) wakeWaitlistLocked(now time.Time) {
+func (m *Manager[T, K]) wakeWaitlistLocked(now time.Time) {
 	if len(m.waitlist) == 0 {
 		return
 	}
 
-	var remaining []*waiter[T]
+	var remaining []*waiter[T, K]
 	for _, w := range m.waitlist {
+		capInfo := m.capacityFn(now, w.spec.Tag)
+		if capInfo.AliveNodes == 0 {
+			remaining = append(remaining, w)
+			continue
+		}
 		need := requiredRate(w.spec.EstimatedRequests, w.spec.Deadline, now)
-		admitted, ok := m.tryAdmitLocked(w.spec, need, now)
+		admitted, ok := m.tryAdmitLocked(w.spec, need, capInfo)
 		if ok {
 			w.ready <- admitted
 			continue
@@ -482,7 +522,7 @@ func (m *Manager[T]) wakeWaitlistLocked(now time.Time) {
 }
 
 // removeWaiter removes w from the waitlist if it is still queued.
-func (m *Manager[T]) removeWaiter(w *waiter[T]) {
+func (m *Manager[T, K]) removeWaiter(w *waiter[T, K]) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -495,8 +535,8 @@ func (m *Manager[T]) removeWaiter(w *waiter[T]) {
 }
 
 // sortWaitlistLocked orders waiters by tier ascending, then deadline ascending.
-func (m *Manager[T]) sortWaitlistLocked() {
-	slices.SortFunc(m.waitlist, func(a *waiter[T], b *waiter[T]) int {
+func (m *Manager[T, K]) sortWaitlistLocked() {
+	slices.SortFunc(m.waitlist, func(a *waiter[T, K], b *waiter[T, K]) int {
 		if a.spec.Tier < b.spec.Tier {
 			return -1
 		}
@@ -513,26 +553,41 @@ func (m *Manager[T]) sortWaitlistLocked() {
 	})
 }
 
-// committedRateLocked sums the reserved rates of all active leases.
-func (m *Manager[T]) committedRateLocked() float64 {
+// committedRateLocked sums the reserved rates of active leases overlapping tag.
+func (m *Manager[T, K]) committedRateLocked(tag K) float64 {
+	committed, _ := m.committedStatsLocked(tag)
+	return committed
+}
+
+// committedStatsLocked returns committed RPS and count for leases overlapping
+// tag.
+func (m *Manager[T, K]) committedStatsLocked(tag K) (float64, int) {
+	var zero K
 	var total float64
+	var count int
 	for _, l := range m.mapIDToLease {
-		l.mu.Lock()
-		if !l.closed {
-			total += l.reservedRate
+		if l.closed {
+			continue
 		}
-		l.mu.Unlock()
+		if tag == zero || m.tagsOverlap(tag, l.tag) {
+			total += l.reservedRate
+			count++
+		}
 	}
-	return total
+	return total, count
+}
+
+// tagsOverlap reports whether tag a and tag b share eligible nodes.
+func (m *Manager[T, K]) tagsOverlap(a K, b K) bool {
+	if a == b {
+		return true
+	}
+	return m.overlapFn(a, b)
 }
 
 // inactiveErrLocked returns an error if the lease has been closed or shed.
-func (l *Lease[T]) inactiveErrLocked() error {
-	l.mu.Lock()
-	closed := l.closed
-	l.mu.Unlock()
-
-	if closed || l.ctx.Err() != nil {
+func (l *Lease[T, K]) inactiveErrLocked() error {
+	if l.closed || l.ctx.Err() != nil {
 		cause := context.Cause(l.ctx)
 		if cause != nil {
 			return cause
@@ -543,7 +598,7 @@ func (l *Lease[T]) inactiveErrLocked() error {
 }
 
 // setReservedRateLocked updates reservedRate and adjusts the in-profile pacer.
-func (l *Lease[T]) setReservedRateLocked(newRate float64) {
+func (l *Lease[T, K]) setReservedRateLocked(newRate float64) {
 	l.reservedRate = newRate
 	if newRate <= 0 {
 		l.inProfileLim = nil
@@ -556,21 +611,27 @@ func (l *Lease[T]) setReservedRateLocked(newRate float64) {
 	l.inProfileLim.SetLimit(rate.Limit(newRate))
 }
 
+// defaultOverlap treats equal tags and zero wildcard tags as overlapping.
+func defaultOverlap[K comparable](a K, b K) bool {
+	var zero K
+	return a == b || a == zero || b == zero
+}
+
 // compareShedOrder orders leases for shedding: highest numeric tier first,
 // then most remaining work first.
-func compareShedOrder[T ~int](a *Lease[T], b *Lease[T]) int {
+func compareShedOrder[T ~int, K comparable](
+	a *Lease[T, K], b *Lease[T, K],
+) int {
 	if a.tier > b.tier {
 		return -1
 	}
 	if a.tier < b.tier {
 		return 1
 	}
-	aRem := a.remaining.Load()
-	bRem := b.remaining.Load()
-	if aRem > bRem {
+	if a.remaining > b.remaining {
 		return -1
 	}
-	if aRem < bRem {
+	if a.remaining < b.remaining {
 		return 1
 	}
 	return 0

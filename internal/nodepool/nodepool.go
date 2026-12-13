@@ -4,11 +4,59 @@ import (
 	"context"
 	"math"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sethvargo/go-retry"
 )
+
+// Node represents a single dual-gated downstream target in the pool.
+type Node[T any, K comparable] struct {
+	ID              string
+	Target          T
+	mapTagToPresent map[K]struct{}
+	rps             uint8
+	minInterval     time.Duration
+	wakeHealth      chan struct{}
+
+	mu            sync.Mutex
+	healthy       bool
+	nextAt        time.Time
+	lastUsed      time.Time
+	inFlight      []time.Time
+	ewma          time.Duration
+	cooldownUntil time.Time
+	cooldownReady bool
+	cooldownTimer *time.Timer
+	failures      uint64
+	backoff       retry.Backoff
+}
+
+// Handle represents a single acquired in-flight execution slot on a Node.
+type Handle[T any, K comparable] struct {
+	pool      *Pool[T, K]
+	node      *Node[T, K]
+	slotIdx   int
+	startedAt time.Time
+	done      bool
+}
+
+// Pool manages a set of dual-gated nodes with health probing and backoff.
+type Pool[T any, K comparable] struct {
+	nodes            []*Node[T, K]
+	ratePerNode      uint8
+	maxInFlight      uint8
+	backoffBase      time.Duration
+	backoffMax       time.Duration
+	healthInterval   time.Duration
+	probe            ProbeFunc[T]
+	onCapacityChange func()
+	onSlotRelease    func()
+	nowFn            func() time.Time
+	ctx              context.Context
+	cancel           context.CancelFunc
+	closeOnce        sync.Once
+	wg               sync.WaitGroup
+}
 
 // defaultRatePerNode is the default strict integer RPS per node.
 const defaultRatePerNode = uint8(1)
@@ -31,85 +79,50 @@ const ewmaKeepWeight = 0.8
 // ewmaSampleWeight is the weight applied to each new latency observation.
 const ewmaSampleWeight = 0.2
 
-// Node represents a single dual-gated downstream target in the pool.
-type Node[T any] struct {
-	ID            string
-	Target        T
-	IsHealthy     atomic.Bool
-	rps           uint8
-	minInterval   int64
-	nextAt        atomic.Int64
-	lastUsed      atomic.Int64
-	inFlight      []atomic.Int64
-	ewmaNanos     atomic.Int64
-	failures      atomic.Uint64
-	recovered     atomic.Pointer[chan struct{}]
-	cooldownTimer atomic.Pointer[time.Timer]
-	wakeHealth    chan struct{}
-}
-
-// Handle represents a single acquired in-flight execution slot on a Node.
-type Handle[T any] struct {
-	pool      *Pool[T]
-	node      *Node[T]
-	slotIdx   int
-	startedAt time.Time
-	done      atomic.Bool
-}
-
-// Pool manages a set of dual-gated nodes with health probing and backoff.
-type Pool[T any] struct {
-	nodes            []*Node[T]
-	ratePerNode      uint8
-	maxInFlight      uint8
-	backoffBase      time.Duration
-	backoffMax       time.Duration
-	backoff          retry.Backoff
-	healthInterval   time.Duration
-	probe            ProbeFunc[T]
-	onCapacityChange func()
-	onSlotRelease    func()
-	nowFn            func() time.Time
-	stopCh           chan struct{}
-	closed           atomic.Bool
-	wg               sync.WaitGroup
-}
-
 // New constructs a Pool over inputs with the supplied options.
-func New[T any](inputs []Input[T], opts ...Option[T]) *Pool[T] {
-	p := &Pool[T]{
+func New[T any, K comparable](
+	inputs []Input[T, K], opts ...Option[T, K],
+) *Pool[T, K] {
+	ctxPool, cancelPool := context.WithCancel(context.Background())
+	p := &Pool[T, K]{
 		ratePerNode:    defaultRatePerNode,
 		maxInFlight:    defaultMaxInFlight,
 		backoffBase:    defaultBackoffBase,
 		backoffMax:     defaultBackoffMax,
 		healthInterval: defaultHealthInterval,
 		nowFn:          time.Now,
-		stopCh:         make(chan struct{}),
+		ctx:            ctxPool,
+		cancel:         cancelPool,
 	}
 	for _, opt := range opts {
 		opt(p)
 	}
-	p.backoff = retry.WithCappedDuration(
-		p.backoffMax, retry.NewFibonacci(p.backoffBase),
-	)
 
-	var minInterval int64
+	var minInterval time.Duration
 	if p.ratePerNode > 0 {
-		minInterval = int64(time.Second) / int64(p.ratePerNode)
+		minInterval = time.Second / time.Duration(p.ratePerNode)
 	}
 
-	nodes := make([]*Node[T], len(inputs))
+	nodes := make([]*Node[T, K], len(inputs))
 	for i := range inputs {
-		n := &Node[T]{
-			ID:          inputs[i].ID,
-			Target:      inputs[i].Target,
-			rps:         p.ratePerNode,
-			minInterval: minInterval,
-			inFlight:    make([]atomic.Int64, p.maxInFlight),
-			wakeHealth:  make(chan struct{}, 1),
+		backoff := retry.WithCappedDuration(
+			p.backoffMax, retry.NewFibonacci(p.backoffBase),
+		)
+		mapTagToPresent := make(map[K]struct{}, len(inputs[i].Tags))
+		for _, tag := range inputs[i].Tags {
+			mapTagToPresent[tag] = struct{}{}
 		}
-		n.IsHealthy.Store(true)
-		nodes[i] = n
+		nodes[i] = &Node[T, K]{
+			ID:              inputs[i].ID,
+			Target:          inputs[i].Target,
+			mapTagToPresent: mapTagToPresent,
+			rps:             p.ratePerNode,
+			minInterval:     minInterval,
+			wakeHealth:      make(chan struct{}, 1),
+			healthy:         true,
+			inFlight:        make([]time.Time, p.maxInFlight),
+			backoff:         backoff,
+		}
 	}
 	p.nodes = nodes
 
@@ -123,76 +136,86 @@ func New[T any](inputs []Input[T], opts ...Option[T]) *Pool[T] {
 }
 
 // Target returns the underlying target handle for the acquired node.
-func (h *Handle[T]) Target() T {
+func (h *Handle[T, K]) Target() T {
 	return h.node.Target
 }
 
-// NodeID returns the identifier of the acquired node.
-func (h *Handle[T]) NodeID() string {
-	return h.node.ID
-}
-
 // Done releases the in-flight slot and updates node health or latency EWMA.
-func (h *Handle[T]) Done(failed bool) {
-	if !h.done.CompareAndSwap(false, true) {
+func (h *Handle[T, K]) Done(failed bool) {
+	n := h.node
+	n.mu.Lock()
+	if h.done {
+		n.mu.Unlock()
 		return
 	}
+	h.done = true
 	latency := h.pool.nowFn().Sub(h.startedAt)
-	h.node.inFlight[h.slotIdx].Store(0)
+	n.inFlight[h.slotIdx] = time.Time{}
 
 	if failed {
-		wasHealthy := h.node.IsHealthy.Swap(false)
+		wasHealthy := n.healthy
+		n.healthy = false
 		if wasHealthy {
-			h.pool.scheduleCooldown(h.node)
+			h.pool.scheduleCooldownLocked(n)
+		}
+		n.mu.Unlock()
+		if wasHealthy {
 			h.pool.notifyCapacityChange()
 		}
 		h.pool.notifySlotRelease()
 		return
 	}
 
-	h.node.failures.Store(0)
-	h.node.updateEWMA(latency)
+	n.failures = 0
+	n.updateEWMALocked(latency)
+	n.mu.Unlock()
 	h.pool.notifySlotRelease()
 }
 
-// TryAcquire selects the least-loaded ready node not in exclude.
-func (p *Pool[T]) TryAcquire(
-	now time.Time, exclude map[string]struct{},
-) (*Handle[T], time.Time, bool) {
-	if p.closed.Load() {
+// TryAcquire selects the least-loaded ready node matching tag not in exclude.
+func (p *Pool[T, K]) TryAcquire(
+	now time.Time, tag K, exclude map[string]struct{},
+) (handle *Handle[T, K], nextReady time.Time, ok bool) {
+	if p.ctx.Err() != nil {
 		return nil, time.Time{}, false
 	}
 
-	nowNano := normalizeNano(now)
 	maxRetries := len(p.nodes) + 1
 	for range maxRetries {
-		var best *Node[T]
+		var best *Node[T, K]
 		bestInFlight := math.MaxInt
-		bestLastUsed := int64(math.MaxInt64)
-		var earliestNano int64
+		var bestLastUsed time.Time
+		var earliest time.Time
 
 		for _, n := range p.nodes {
 			_, excluded := exclude[n.ID]
-			if excluded || !n.IsHealthy.Load() || n.rps == 0 {
+			if excluded || n.rps == 0 || !n.hasTag(tag) {
 				continue
 			}
 
-			active := n.activeInFlight()
+			n.mu.Lock()
+			if !n.healthy {
+				n.mu.Unlock()
+				continue
+			}
+			active := n.activeInFlightLocked()
 			if active >= len(n.inFlight) {
+				n.mu.Unlock()
 				continue
 			}
+			nextAt := n.nextAt
+			lastUsed := n.lastUsed
+			n.mu.Unlock()
 
-			nextAt := n.nextAt.Load()
-			if nowNano < nextAt {
-				if earliestNano == 0 || nextAt < earliestNano {
-					earliestNano = nextAt
+			if now.Before(nextAt) {
+				if earliest.IsZero() || nextAt.Before(earliest) {
+					earliest = nextAt
 				}
 				continue
 			}
 
-			lastUsed := n.lastUsed.Load()
 			better := active < bestInFlight ||
-				(active == bestInFlight && lastUsed < bestLastUsed)
+				(active == bestInFlight && lastUsed.Before(bestLastUsed))
 			if better {
 				best = n
 				bestInFlight = active
@@ -201,39 +224,60 @@ func (p *Pool[T]) TryAcquire(
 		}
 
 		if best == nil {
-			if earliestNano > 0 {
-				return nil, time.Unix(0, earliestNano), false
-			}
-			return nil, time.Time{}, false
+			return nil, earliest, false
 		}
 
-		slotIdx, waitNano, ok := best.tryClaim(nowNano)
-		if ok {
-			return &Handle[T]{
+		slotIdx, waitAt, claimed := best.tryClaim(now)
+		if claimed {
+			return &Handle[T, K]{
 				pool:      p,
 				node:      best,
 				slotIdx:   slotIdx,
 				startedAt: now,
 			}, time.Time{}, true
 		}
-		if waitNano > 0 && (earliestNano == 0 || waitNano < earliestNano) {
-			earliestNano = waitNano
+		if !waitAt.IsZero() && (earliest.IsZero() || waitAt.Before(earliest)) {
+			earliest = waitAt
 		}
 	}
 	return nil, time.Time{}, false
 }
 
-// HasHealthyExcluding reports whether a healthy enabled node is not excluded.
-func (p *Pool[T]) HasHealthyExcluding(exclude map[string]struct{}) bool {
-	if p.closed.Load() {
+// HasHealthyExcluding reports whether a healthy node matching tag is available.
+func (p *Pool[T, K]) HasHealthyExcluding(
+	tag K, exclude map[string]struct{},
+) bool {
+	if p.ctx.Err() != nil {
 		return false
 	}
 	for _, n := range p.nodes {
 		_, excluded := exclude[n.ID]
-		if excluded || n.rps == 0 {
+		if excluded || n.rps == 0 || !n.hasTag(tag) {
 			continue
 		}
-		if n.IsHealthy.Load() {
+		n.mu.Lock()
+		healthy := n.healthy
+		n.mu.Unlock()
+		if healthy {
+			return true
+		}
+	}
+	return false
+}
+
+// TagsOverlap reports whether tags a and b share at least one healthy node.
+func (p *Pool[T, K]) TagsOverlap(a K, b K) bool {
+	if a == b {
+		return true
+	}
+	for _, n := range p.nodes {
+		if n.rps == 0 || !n.hasTag(a) || !n.hasTag(b) {
+			continue
+		}
+		n.mu.Lock()
+		healthy := n.healthy
+		n.mu.Unlock()
+		if healthy {
 			return true
 		}
 	}
@@ -241,59 +285,94 @@ func (p *Pool[T]) HasHealthyExcluding(exclude map[string]struct{}) bool {
 }
 
 // EffectiveRPS returns the sum of sustainable RPS across all healthy nodes.
-func (p *Pool[T]) EffectiveRPS(now time.Time) float64 {
+func (p *Pool[T, K]) EffectiveRPS(now time.Time) float64 {
+	var zero K
+	return p.EffectiveRPSForTag(now, zero)
+}
+
+// EffectiveRPSForTag returns sustainable RPS across healthy nodes matching tag.
+func (p *Pool[T, K]) EffectiveRPSForTag(now time.Time, tag K) float64 {
 	var total float64
 	for _, n := range p.nodes {
+		if !n.hasTag(tag) {
+			continue
+		}
 		total += n.EffectiveRPS(now)
 	}
 	return total
 }
 
 // Stats returns a point-in-time snapshot of pool health and throughput metrics.
-func (p *Pool[T]) Stats(now time.Time) Stats {
-	stats := Stats{
-		TotalNodes: len(p.nodes),
-	}
+func (p *Pool[T, K]) Stats(now time.Time) Stats {
+	var zero K
+	return p.StatsForTag(now, zero)
+}
+
+// StatsForTag returns a snapshot of health and throughput for nodes with tag.
+func (p *Pool[T, K]) StatsForTag(now time.Time, tag K) Stats {
+	var stats Stats
 	for _, n := range p.nodes {
+		if !n.hasTag(tag) {
+			continue
+		}
+		stats.TotalNodes++
+		n.mu.Lock()
 		stats.MaxRPS += float64(n.rps)
-		stats.ActiveInFlight += n.activeInFlight()
-		if n.IsHealthy.Load() {
+		stats.ActiveInFlight += n.activeInFlightLocked()
+		if n.healthy {
 			stats.AliveNodes++
-			stats.EffectiveRPS += n.EffectiveRPS(now)
+			stats.EffectiveRPS += n.effectiveRPSLocked(now)
 		} else {
 			stats.DeadNodes++
 		}
+		n.mu.Unlock()
 	}
 	return stats
 }
 
 // Close stops all background health probes and pending cooldown timers.
-func (p *Pool[T]) Close() {
-	if !p.closed.CompareAndSwap(false, true) {
-		return
-	}
-	close(p.stopCh)
-	for _, n := range p.nodes {
-		timer := n.cooldownTimer.Swap(nil)
-		if timer != nil {
-			timer.Stop()
+func (p *Pool[T, K]) Close() {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		for _, n := range p.nodes {
+			n.mu.Lock()
+			if n.cooldownTimer != nil {
+				n.cooldownTimer.Stop()
+				n.cooldownTimer = nil
+			}
+			n.mu.Unlock()
 		}
-	}
-	p.wg.Wait()
+		p.wg.Wait()
+	})
 }
 
 // EffectiveRPS computes the sustainable RPS of n given its rate and latency.
-func (n *Node[T]) EffectiveRPS(now time.Time) float64 {
-	if !n.IsHealthy.Load() || n.rps == 0 {
+func (n *Node[T, K]) EffectiveRPS(now time.Time) float64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.effectiveRPSLocked(now)
+}
+
+// hasTag reports whether n carries tag or tag is the zero wildcard value.
+func (n *Node[T, K]) hasTag(tag K) bool {
+	var zero K
+	if tag == zero {
+		return true
+	}
+	_, ok := n.mapTagToPresent[tag]
+	return ok
+}
+
+// effectiveRPSLocked computes sustainable RPS while holding n.mu.
+func (n *Node[T, K]) effectiveRPSLocked(now time.Time) float64 {
+	if !n.healthy || n.rps == 0 {
 		return 0
 	}
 
-	effectiveLat := n.ewmaNanos.Load()
-	nowNano := normalizeNano(now)
-	for i := range n.inFlight {
-		started := n.inFlight[i].Load()
-		if started > 0 {
-			age := nowNano - started
+	effectiveLat := n.ewma
+	for _, started := range n.inFlight {
+		if !started.IsZero() {
+			age := now.Sub(started)
 			if age > effectiveLat {
 				effectiveLat = age
 			}
@@ -304,214 +383,191 @@ func (n *Node[T]) EffectiveRPS(now time.Time) float64 {
 	if effectiveLat <= 0 {
 		return rpsFloat
 	}
-	latSeconds := float64(effectiveLat) / float64(time.Second)
-	concurrencyBound := float64(len(n.inFlight)) / latSeconds
+	concurrencyBound := float64(len(n.inFlight)) / effectiveLat.Seconds()
 	return min(rpsFloat, concurrencyBound)
 }
 
 // tryClaim atomically reserves an in-flight slot and strict rate window on n.
-func (n *Node[T]) tryClaim(nowNano int64) (int, int64, bool) {
-	if n.rps == 0 || !n.IsHealthy.Load() {
-		return -1, 0, false
+func (n *Node[T, K]) tryClaim(now time.Time) (int, time.Time, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.rps == 0 || !n.healthy {
+		return -1, time.Time{}, false
 	}
 
 	slotIdx := -1
 	for i := range n.inFlight {
-		if n.inFlight[i].CompareAndSwap(0, nowNano) {
+		if n.inFlight[i].IsZero() {
 			slotIdx = i
 			break
 		}
 	}
 	if slotIdx < 0 {
-		return -1, 0, false
+		return -1, time.Time{}, false
+	}
+	if now.Before(n.nextAt) {
+		return -1, n.nextAt, false
 	}
 
-	for {
-		cur := n.nextAt.Load()
-		if nowNano < cur {
-			n.inFlight[slotIdx].Store(0)
-			return -1, cur, false
-		}
-		if n.nextAt.CompareAndSwap(cur, nowNano+n.minInterval) {
-			break
-		}
-	}
-
-	if !n.IsHealthy.Load() {
-		n.inFlight[slotIdx].Store(0)
-		return -1, 0, false
-	}
-	n.lastUsed.Store(nowNano)
-	return slotIdx, 0, true
+	n.inFlight[slotIdx] = now
+	n.nextAt = now.Add(n.minInterval)
+	n.lastUsed = now
+	return slotIdx, time.Time{}, true
 }
 
-// activeInFlight counts the currently occupied in-flight slots on n.
-func (n *Node[T]) activeInFlight() int {
+// activeInFlightLocked counts occupied in-flight slots while holding n.mu.
+func (n *Node[T, K]) activeInFlightLocked() int {
 	var count int
-	for i := range n.inFlight {
-		if n.inFlight[i].Load() > 0 {
+	for _, started := range n.inFlight {
+		if !started.IsZero() {
 			count++
 		}
 	}
 	return count
 }
 
-// updateEWMA blends latency into n.ewmaNanos via a lock-free CAS loop.
-func (n *Node[T]) updateEWMA(latency time.Duration) {
-	latNano := latency.Nanoseconds()
-	if latNano <= 0 {
+// updateEWMALocked blends latency into n.ewma while holding n.mu.
+func (n *Node[T, K]) updateEWMALocked(latency time.Duration) {
+	if latency <= 0 {
 		return
 	}
-	for {
-		cur := n.ewmaNanos.Load()
-		var next int64
-		if cur == 0 {
-			next = latNano
-		} else {
-			blended := ewmaKeepWeight*float64(cur) +
-				ewmaSampleWeight*float64(latNano)
-			next = int64(blended)
-		}
-		if n.ewmaNanos.CompareAndSwap(cur, next) {
-			return
-		}
+	if n.ewma == 0 {
+		n.ewma = latency
+		return
 	}
+	blended := ewmaKeepWeight*float64(n.ewma) +
+		ewmaSampleWeight*float64(latency)
+	n.ewma = time.Duration(blended)
 }
 
-// nextBackoffDelay advances n's Fibonacci backoff and returns the next delay.
-func (p *Pool[T]) nextBackoffDelay(n *Node[T]) time.Duration {
-	attempt := n.failures.Add(1) - 1
-	delay, _ := p.backoff(attempt)
-	return delay
-}
-
-// scheduleCooldown arms a single AfterFunc timer to close n's recovery channel.
-func (p *Pool[T]) scheduleCooldown(n *Node[T]) {
-	if p.closed.Load() {
+// scheduleCooldownLocked arms a cooldown timer while holding n.mu.
+func (p *Pool[T, K]) scheduleCooldownLocked(n *Node[T, K]) {
+	if p.ctx.Err() != nil {
 		return
 	}
 
-	delay := p.nextBackoffDelay(n)
-	ch := make(chan struct{})
-	n.recovered.Store(&ch)
+	attempt := n.failures
+	n.failures++
+	delay, _ := n.backoff(attempt)
 
-	timer := time.AfterFunc(delay, func() {
-		if p.closed.Load() {
+	n.cooldownUntil = p.nowFn().Add(delay)
+	n.cooldownReady = false
+	if n.cooldownTimer != nil {
+		n.cooldownTimer.Stop()
+	}
+
+	n.cooldownTimer = time.AfterFunc(delay, func() {
+		if p.ctx.Err() != nil {
 			return
 		}
-		close(ch)
 		if p.probe == nil {
-			n.recovered.Store(nil)
-			n.IsHealthy.Store(true)
+			n.mu.Lock()
+			n.healthy = true
+			n.cooldownUntil = time.Time{}
+			n.mu.Unlock()
 			p.notifyCapacityChange()
+			return
 		}
+		n.mu.Lock()
+		n.cooldownReady = true
+		n.mu.Unlock()
+		n.wake()
 	})
-	prev := n.cooldownTimer.Swap(timer)
-	if prev != nil {
-		prev.Stop()
-	}
 
 	if p.probe != nil {
-		select {
-		case n.wakeHealth <- struct{}{}:
-		default:
-		}
+		n.wake()
+	}
+}
+
+// wake signals the node's health loop without blocking.
+func (n *Node[T, K]) wake() {
+	select {
+	case n.wakeHealth <- struct{}{}:
+	default:
 	}
 }
 
 // healthLoop runs periodic probes for healthy nodes and waits on cooldowns.
-func (p *Pool[T]) healthLoop(n *Node[T]) {
+func (p *Pool[T, K]) healthLoop(n *Node[T, K]) {
 	defer p.wg.Done()
 	ticker := time.NewTicker(p.healthInterval)
 	defer ticker.Stop()
 
 	for {
-		if !n.IsHealthy.Load() {
-			chPtr := n.recovered.Load()
-			if chPtr != nil {
-				select {
-				case <-p.stopCh:
-					return
-				case <-*chPtr:
-					p.probeNode(n)
-					continue
-				}
-			}
+		n.mu.Lock()
+		healthy := n.healthy
+		ready := n.cooldownReady
+		if ready {
+			n.cooldownReady = false
+		}
+		n.mu.Unlock()
+
+		if !healthy && ready {
+			p.probeNode(n)
+			continue
+		}
+
+		var waitC <-chan time.Time
+		if healthy {
+			waitC = ticker.C
 		}
 
 		select {
-		case <-p.stopCh:
+		case <-p.ctx.Done():
 			return
 		case <-n.wakeHealth:
-		case <-ticker.C:
-			if n.IsHealthy.Load() {
-				p.probeNode(n)
-			}
+		case <-waitC:
+			p.probeNode(n)
 		}
 	}
 }
 
 // probeNode executes the configured health probe against n and updates state.
-func (p *Pool[T]) probeNode(n *Node[T]) {
-	ctxProbe, cancelProbe := context.WithTimeout(
-		context.Background(), p.healthInterval,
-	)
+func (p *Pool[T, K]) probeNode(n *Node[T, K]) {
+	ctxProbe, cancelProbe := context.WithTimeout(p.ctx, p.healthInterval)
 	defer cancelProbe()
-
-	// Cancel probe promptly if pool closes while probing.
-	doneProbe := make(chan struct{})
-	go func() {
-		select {
-		case <-p.stopCh:
-			cancelProbe()
-		case <-doneProbe:
-		}
-	}()
 
 	start := p.nowFn()
 	err := p.probe(ctxProbe, n.Target)
-	close(doneProbe)
-	if p.closed.Load() {
+	if p.ctx.Err() != nil {
 		return
 	}
 
+	n.mu.Lock()
 	if err != nil {
-		wasHealthy := n.IsHealthy.Swap(false)
-		p.scheduleCooldown(n)
+		wasHealthy := n.healthy
+		n.healthy = false
+		p.scheduleCooldownLocked(n)
+		n.mu.Unlock()
 		if wasHealthy {
 			p.notifyCapacityChange()
 		}
 		return
 	}
 
-	n.failures.Store(0)
-	n.recovered.Store(nil)
-	n.updateEWMA(p.nowFn().Sub(start))
-	wasHealthy := n.IsHealthy.Swap(true)
+	n.failures = 0
+	n.cooldownUntil = time.Time{}
+	n.cooldownReady = false
+	n.updateEWMALocked(p.nowFn().Sub(start))
+	wasHealthy := n.healthy
+	n.healthy = true
+	n.mu.Unlock()
 	if !wasHealthy {
 		p.notifyCapacityChange()
 	}
 }
 
 // notifyCapacityChange invokes the capacity-change callback if configured.
-func (p *Pool[T]) notifyCapacityChange() {
+func (p *Pool[T, K]) notifyCapacityChange() {
 	if p.onCapacityChange != nil {
 		p.onCapacityChange()
 	}
 }
 
 // notifySlotRelease invokes the slot-release callback if configured.
-func (p *Pool[T]) notifySlotRelease() {
+func (p *Pool[T, K]) notifySlotRelease() {
 	if p.onSlotRelease != nil {
 		p.onSlotRelease()
 	}
-}
-
-// normalizeNano converts t to a strictly positive Unix nanosecond timestamp.
-func normalizeNano(t time.Time) int64 {
-	ns := t.UnixNano()
-	if ns <= 0 {
-		return 1
-	}
-	return ns
 }

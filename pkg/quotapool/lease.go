@@ -10,31 +10,13 @@ import (
 )
 
 // Lease represents an admitted quota reservation for a multi-request job.
-type Lease[T Tier] interface {
-	// Do executes a request through the lease with capacity-gated failover.
-	Do(ctx context.Context, fn RequestFunc) (resp *Response, err error)
-
-	// Adjust updates the remaining request count with sunk-cost protection.
-	Adjust(remaining uint32) (err error)
-
-	// Renew atomically rolls the lease into a new window without releasing it.
-	Renew(spec LeaseSpec[T]) (err error)
-
-	// Context returns the lease context cancelled when shed or closed.
-	Context() (ctx context.Context)
-
-	// Close releases the lease reservation and wakes waiting acquisitions.
-	Close()
+type Lease[T Tier, K comparable] struct {
+	pool  *Pool[T, K]
+	inner *lease.Lease[T, K]
 }
 
-// defaultLease implements Lease on top of internal lease and dispatch layers.
-type defaultLease[T Tier] struct {
-	pool  *defaultPool[T]
-	inner *lease.Lease[T]
-}
-
-// Do dispatches a request built by fn and transparently fails over on errors.
-func (l *defaultLease[T]) Do(
+// Do executes a request through the lease with capacity-gated failover.
+func (l *Lease[T, K]) Do(
 	ctx context.Context, fn RequestFunc,
 ) (*Response, error) {
 	ctxCall, cancelCall := context.WithCancelCause(ctx)
@@ -46,20 +28,19 @@ func (l *defaultLease[T]) Do(
 	})
 	defer stopWatch()
 
+	tag := l.inner.Tag()
 	inProfile := l.inner.ConsumeInProfile()
 	mapTriedToUsed := make(map[string]struct{}, l.pool.maxAttempts)
 	var failovers uint8
 
-	for attempt := uint8(1); attempt <= l.pool.maxAttempts; attempt++ {
-		if ctxCall.Err() != nil {
-			return nil, context.Cause(ctxCall)
-		}
-		if !l.pool.nodes.HasHealthyExcluding(mapTriedToUsed) {
+	for attempt := range l.pool.maxAttempts {
+		if !l.pool.nodes.HasHealthyExcluding(tag, mapTriedToUsed) {
 			return nil, ErrNoHealthyNodes
 		}
 
-		handle, err := l.pool.scheduler.Acquire(ctxCall, dispatch.Request[T]{
+		handle, err := l.pool.scheduler.Acquire(ctxCall, dispatch.Request[T, K]{
 			Tier:      l.inner.Tier(),
+			Tag:       tag,
 			InProfile: inProfile || attempt > 1,
 			Deadline:  l.inner.Deadline(),
 			Exclude:   mapTriedToUsed,
@@ -89,12 +70,6 @@ func (l *defaultLease[T]) Do(
 				return nil, context.Cause(ctxCall)
 			}
 			handle.Done(true)
-			if ctxCall.Err() != nil {
-				return nil, context.Cause(ctxCall)
-			}
-			if !l.pool.nodes.HasHealthyExcluding(mapTriedToUsed) {
-				return nil, ErrNoHealthyNodes
-			}
 			failovers++
 			continue
 		}
@@ -104,12 +79,6 @@ func (l *defaultLease[T]) Do(
 			_, _ = io.Copy(io.Discard, httpResp.Body)
 			_ = httpResp.Body.Close()
 			handle.Done(true)
-			if ctxCall.Err() != nil {
-				return nil, context.Cause(ctxCall)
-			}
-			if !l.pool.nodes.HasHealthyExcluding(mapTriedToUsed) {
-				return nil, ErrNoHealthyNodes
-			}
 			failovers++
 			continue
 		}
@@ -135,14 +104,15 @@ func (l *defaultLease[T]) Do(
 }
 
 // Adjust updates the remaining request count with sunk-cost protection.
-func (l *defaultLease[T]) Adjust(remaining uint32) error {
+func (l *Lease[T, K]) Adjust(remaining uint32) error {
 	return l.inner.Adjust(remaining)
 }
 
 // Renew atomically rolls the lease into spec without releasing its slot.
-func (l *defaultLease[T]) Renew(spec LeaseSpec[T]) error {
-	return l.inner.Renew(lease.Spec[T]{
+func (l *Lease[T, K]) Renew(spec LeaseSpec[T, K]) error {
+	return l.inner.Renew(lease.Spec[T, K]{
 		Tier:              spec.Tier,
+		Tag:               spec.Tag,
 		EstimatedRequests: spec.EstimatedRequests,
 		Deadline:          spec.Deadline,
 		MaxWait:           spec.MaxWait,
@@ -150,11 +120,11 @@ func (l *defaultLease[T]) Renew(spec LeaseSpec[T]) error {
 }
 
 // Context returns the lease context cancelled when shed or closed.
-func (l *defaultLease[T]) Context() context.Context {
+func (l *Lease[T, K]) Context() context.Context {
 	return l.inner.Context()
 }
 
 // Close releases the lease reservation and wakes waiting acquisitions.
-func (l *defaultLease[T]) Close() {
+func (l *Lease[T, K]) Close() {
 	l.inner.Close()
 }

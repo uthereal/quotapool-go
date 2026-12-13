@@ -2,10 +2,11 @@ package nodepool
 
 import "context"
 
-// Input defines a node identifier and target handle passed to New.
-type Input[T any] struct {
+// Input defines a node identifier, target handle, and capability tags.
+type Input[T any, K comparable] struct {
 	ID     string
 	Target T
+	Tags   []K
 }
 
 // ProbeFunc checks whether a node target is healthy.

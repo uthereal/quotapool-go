@@ -11,30 +11,28 @@ type Tier interface {
 	~int
 }
 
-// Clock supplies the current time for scheduling, pacing, and latency tracking.
-type Clock interface {
-	// Now returns the current time.
-	Now() (now time.Time)
-}
-
 // RequestFunc constructs a fresh HTTP request for a selected endpoint baseURL.
 type RequestFunc func(
 	ctx context.Context, baseURL string,
 ) (req *http.Request, err error)
 
 // HealthProbe verifies whether ep is healthy and ready to serve traffic.
-type HealthProbe func(ctx context.Context, ep Endpoint) (err error)
+type HealthProbe[K comparable] func(
+	ctx context.Context, ep Endpoint[K],
+) (err error)
 
-// Endpoint pairs a downstream identifier and base URL with its HTTP client.
-type Endpoint struct {
+// Endpoint pairs a downstream identifier, base URL, HTTP client, and tags.
+type Endpoint[K comparable] struct {
 	ID      string
 	BaseURL string
 	Client  *http.Client
+	Tags    []K
 }
 
 // LeaseSpec configures a multi-request quota reservation request.
-type LeaseSpec[T Tier] struct {
+type LeaseSpec[T Tier, K comparable] struct {
 	Tier              T
+	Tag               K
 	EstimatedRequests uint32
 	Deadline          time.Time
 	MaxWait           time.Duration

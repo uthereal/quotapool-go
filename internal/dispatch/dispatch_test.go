@@ -19,8 +19,8 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 	var order []string
 	var nextToken atomic.Int32
 
-	sched := dispatch.New[int, int](
-		func(now time.Time, exclude map[string]struct{}) (
+	sched := dispatch.New[int, string, int](
+		func(now time.Time, tag string, exclude map[string]struct{}) (
 			int, time.Time, bool,
 		) {
 			if !allow.Load() {
@@ -39,11 +39,11 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 	base := time.Now()
 	specs := []struct {
 		name string
-		req  dispatch.Request[int]
+		req  dispatch.Request[int, string]
 	}{
 		{
 			name: "opportunistic-t0",
-			req: dispatch.Request[int]{
+			req: dispatch.Request[int, string]{
 				Tier:      0,
 				InProfile: false,
 				Deadline:  base.Add(5 * time.Second),
@@ -51,7 +51,7 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 		},
 		{
 			name: "inprofile-t1-late",
-			req: dispatch.Request[int]{
+			req: dispatch.Request[int, string]{
 				Tier:      1,
 				InProfile: true,
 				Deadline:  base.Add(20 * time.Second),
@@ -59,7 +59,7 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 		},
 		{
 			name: "inprofile-t1-early",
-			req: dispatch.Request[int]{
+			req: dispatch.Request[int, string]{
 				Tier:      1,
 				InProfile: true,
 				Deadline:  base.Add(10 * time.Second),
@@ -67,7 +67,7 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 		},
 		{
 			name: "inprofile-t0",
-			req: dispatch.Request[int]{
+			req: dispatch.Request[int, string]{
 				Tier:      0,
 				InProfile: true,
 				Deadline:  base.Add(30 * time.Second),
@@ -109,14 +109,14 @@ func TestSchedulerTwoBandPriorityAndEDF(t *testing.T) {
 
 func TestSchedulerTimerWakeupAndCancel(t *testing.T) {
 	readyAt := time.Now().Add(40 * time.Millisecond)
-	sched := dispatch.New[int, string](
-		func(now time.Time, exclude map[string]struct{}) (
+	sched := dispatch.New[int, string, string](
+		func(now time.Time, tag string, exclude map[string]struct{}) (
 			string, time.Time, bool,
 		) {
 			if now.Before(readyAt) {
 				return "", readyAt, false
 			}
-			return "ok", time.Time{}, true
+			return tag, time.Time{}, true
 		},
 	)
 	defer sched.Close()
@@ -126,17 +126,18 @@ func TestSchedulerTimerWakeupAndCancel(t *testing.T) {
 	)
 	defer cancelTimeout()
 
-	got, err := sched.Acquire(ctxTimeout, dispatch.Request[int]{
+	got, err := sched.Acquire(ctxTimeout, dispatch.Request[int, string]{
 		Tier:      0,
+		Tag:       "global",
 		InProfile: true,
 		Deadline:  time.Now().Add(time.Second),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "ok", got)
+	assert.Equal(t, "global", got)
 
 	// Cancelled context must fail immediately.
 	ctxCancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = sched.Acquire(ctxCancelled, dispatch.Request[int]{})
+	_, err = sched.Acquire(ctxCancelled, dispatch.Request[int, string]{})
 	require.ErrorIs(t, err, context.Canceled)
 }
