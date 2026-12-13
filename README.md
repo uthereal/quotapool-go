@@ -19,7 +19,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/uthereal/quotapool-go/pkg/quotapool"
@@ -50,9 +52,12 @@ func main() {
 		quotapool.WithBackoff[Priority](1*time.Second, 2*time.Minute),
 	)
 	if err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	defer pool.Close()
+	defer func(pool quotapool.Pool[Priority]) {
+		_ = pool.Close()
+	}(pool)
 
 	ctx := context.Background()
 	lease, err := pool.AcquireLease(ctx, quotapool.LeaseSpec[Priority]{
@@ -62,7 +67,8 @@ func main() {
 		MaxWait:           3 * time.Second,
 	})
 	if err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 	defer lease.Close()
 
@@ -70,7 +76,8 @@ func main() {
 		return http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", nil)
 	})
 	if err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 ```

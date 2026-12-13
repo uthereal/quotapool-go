@@ -28,7 +28,7 @@ func TestPoolDualGateRateAndInFlight(t *testing.T) {
 	h1, nextReady, ok := p.TryAcquire(now, nil)
 	require.True(t, ok)
 	assert.True(t, nextReady.IsZero())
-	assert.Equal(t, "n1", h1.NodeID())
+	assert.Equal(t, "http://n1", h1.Target())
 
 	// Same timestamp must be rejected by strict 1 req/s spacing.
 	_, nextReady, ok = p.TryAcquire(now, nil)

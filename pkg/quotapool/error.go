@@ -18,6 +18,9 @@ var ErrShedCapacityDrop = lease.ErrShedCapacityDrop
 // ErrShedPreempted indicates an active lease was preempted by higher priority.
 var ErrShedPreempted = lease.ErrShedPreempted
 
+// ErrInvalidDeadline indicates that a lease deadline is zero.
+var ErrInvalidDeadline = lease.ErrInvalidDeadline
+
 // ErrNoHealthyNodes indicates that no untried healthy endpoints remain.
 var ErrNoHealthyNodes = errors.New("no healthy nodes available")
 

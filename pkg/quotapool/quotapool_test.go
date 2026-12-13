@@ -124,15 +124,13 @@ func TestPoolSheddingOnCapacityDropDuringFailover(t *testing.T) {
 	)
 }
 
-func TestPoolEstimatorAndClockOption(t *testing.T) {
+func TestPoolEstimatorAndZeroValue(t *testing.T) {
 	srv := newStatusServer(t, http.StatusOK, "ok")
-	clock := newFakeClock(time.Unix(2000, 0))
 
 	pool, err := quotapool.NewPool[testTier](
 		[]quotapool.Endpoint{
 			{ID: "n1", BaseURL: srv.URL, Client: srv.Client()},
 		},
-		quotapool.WithClock[testTier](clock),
 		quotapool.WithTierHeadroom[testTier](tierCritical, 0.5),
 		quotapool.WithFailoverStatuses[testTier](
 			http.StatusBadGateway, http.StatusServiceUnavailable,
@@ -143,15 +141,33 @@ func TestPoolEstimatorAndClockOption(t *testing.T) {
 		_ = pool.Close()
 	}()
 
-	est := quotapool.NewEstimator(10, 5)
+	var zeroEst quotapool.Estimator
+	assert.Equal(t, uint32(0), zeroEst.Percentile(0.9))
+	zeroEst.Record(10)
+	zeroEst.Record(20)
+	assert.Equal(t, uint32(20), zeroEst.Percentile(0.9))
+
+	est := quotapool.NewEstimator(3, 5)
 	assert.Equal(t, uint32(5), est.Percentile(0.9))
 	est.Record(8)
 	est.Record(12)
-	assert.Equal(t, 2, est.Count())
-	assert.Equal(t, uint32(12), est.Percentile(0.9))
+	est.Record(16)
+	assert.Equal(t, uint32(16), est.Percentile(0.9))
+	est.Record(100)
+	assert.Equal(t, uint32(12), est.Percentile(0.0))
+	assert.Equal(t, uint32(100), est.Percentile(1.0))
 
 	stats := pool.Stats()
 	assert.Equal(t, 1, stats.TotalNodes)
 	assert.Equal(t, 1, stats.AliveNodes)
 	assert.InDelta(t, 1.0, stats.EffectiveRPS, 0.001)
+
+	_, err = pool.AcquireLease(
+		context.Background(),
+		quotapool.LeaseSpec[testTier]{
+			Tier:              tierCriticalPlus,
+			EstimatedRequests: 1,
+		},
+	)
+	require.ErrorIs(t, err, quotapool.ErrInvalidDeadline)
 }

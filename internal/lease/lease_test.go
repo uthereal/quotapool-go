@@ -93,7 +93,14 @@ func TestManagerAdjustSunkCostAndRenew(t *testing.T) {
 		Deadline:          now.Add(10 * time.Second),
 	})
 	require.NoError(t, err)
-	assert.Equal(t, uint32(30), l1.Remaining())
+	committed, _ := mgr.Stats()
+	assert.InDelta(t, 3.0, committed, 0.001)
+
+	err = l1.Renew(lease.Spec[int]{Tier: 1, EstimatedRequests: 10})
+	require.ErrorIs(t, err, lease.ErrInvalidDeadline)
+
+	_, err = mgr.Acquire(ctx, lease.Spec[int]{Tier: 1, EstimatedRequests: 10})
+	require.ErrorIs(t, err, lease.ErrInvalidDeadline)
 }
 
 func TestManagerRebalanceShedsHighestTierAndMostRemaining(t *testing.T) {

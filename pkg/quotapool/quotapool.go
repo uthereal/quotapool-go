@@ -11,24 +11,7 @@ import (
 )
 
 // Pool manages tiered lease admission and dual-gated HTTP dispatch.
-type Pool[T Tier] interface {
-	// AcquireLease reserves quota for a job or waits up to spec.MaxWait.
-	AcquireLease(
-		ctx context.Context, spec LeaseSpec[T],
-	) (lease Lease[T], err error)
-
-	// Stats returns a point-in-time snapshot of pool health and capacity.
-	Stats() (stats PoolStats)
-
-	// Close shuts down background probes, scheduler loops, and active leases.
-	Close() (err error)
-}
-
-// realClock implements Clock using the standard time.Now function.
-type realClock struct{}
-
-// defaultPool implements Pool by wiring nodepool, lease, and dispatch.
-type defaultPool[T Tier] struct {
+type Pool[T Tier] struct {
 	ratePerNode         uint8
 	maxInFlight         uint8
 	maxAttempts         uint8
@@ -36,7 +19,7 @@ type defaultPool[T Tier] struct {
 	backoffMax          time.Duration
 	healthInterval      time.Duration
 	probe               HealthProbe
-	clock               Clock
+	nowFn               func() time.Time
 	mapTierToHeadroom   map[T]float64
 	mapStatusToFailover map[int]struct{}
 
@@ -63,27 +46,22 @@ const defaultBackoffMax = 2 * time.Minute
 // defaultHealthInterval is the default periodic health probe interval.
 const defaultHealthInterval = 10 * time.Second
 
-// Now returns the current system time.
-func (realClock) Now() time.Time {
-	return time.Now()
-}
-
 // NewPool constructs a Pool over endpoints with the supplied options.
 func NewPool[T Tier](
 	endpoints []Endpoint, opts ...Option[T],
-) (Pool[T], error) {
+) (*Pool[T], error) {
 	if len(endpoints) == 0 {
 		return nil, ErrNoEndpoints
 	}
 
-	p := &defaultPool[T]{
+	p := &Pool[T]{
 		ratePerNode:       defaultRatePerNode,
 		maxInFlight:       defaultMaxInFlight,
 		maxAttempts:       defaultMaxAttempts,
 		backoffBase:       defaultBackoffBase,
 		backoffMax:        defaultBackoffMax,
 		healthInterval:    defaultHealthInterval,
-		clock:             realClock{},
+		nowFn:             time.Now,
 		mapTierToHeadroom: make(map[T]float64),
 		mapStatusToFailover: map[int]struct{}{
 			http.StatusBadGateway: {},
@@ -108,7 +86,7 @@ func NewPool[T Tier](
 	var nodes *nodepool.Pool[Endpoint]
 
 	leaseOpts := make([]lease.Option[T], 0, len(p.mapTierToHeadroom)+1)
-	leaseOpts = append(leaseOpts, lease.WithNowFunc[T](p.clock.Now))
+	leaseOpts = append(leaseOpts, lease.WithNowFunc[T](p.nowFn))
 	for tier, headroom := range p.mapTierToHeadroom {
 		leaseOpts = append(leaseOpts, lease.WithTierHeadroom(tier, headroom))
 	}
@@ -125,14 +103,14 @@ func NewPool[T Tier](
 		) {
 			return nodes.TryAcquire(now, exclude)
 		},
-		dispatch.WithNowFunc[T, *nodepool.Handle[Endpoint]](p.clock.Now),
+		dispatch.WithNowFunc[T, *nodepool.Handle[Endpoint]](p.nowFn),
 	)
 
 	nodeOpts := []nodepool.Option[Endpoint]{
 		nodepool.WithRatePerNode[Endpoint](p.ratePerNode),
 		nodepool.WithMaxInFlight[Endpoint](p.maxInFlight),
 		nodepool.WithBackoff[Endpoint](p.backoffBase, p.backoffMax),
-		nodepool.WithNowFunc[Endpoint](p.clock.Now),
+		nodepool.WithNowFunc[Endpoint](p.nowFn),
 		nodepool.WithOnCapacityChange[Endpoint](func() {
 			p.leases.Rebalance()
 			p.scheduler.Notify()
@@ -160,9 +138,9 @@ func NewPool[T Tier](
 }
 
 // AcquireLease reserves quota for spec or waits up to spec.MaxWait.
-func (p *defaultPool[T]) AcquireLease(
+func (p *Pool[T]) AcquireLease(
 	ctx context.Context, spec LeaseSpec[T],
-) (Lease[T], error) {
+) (*Lease[T], error) {
 	inner, err := p.leases.Acquire(ctx, lease.Spec[T]{
 		Tier:              spec.Tier,
 		EstimatedRequests: spec.EstimatedRequests,
@@ -172,15 +150,15 @@ func (p *defaultPool[T]) AcquireLease(
 	if err != nil {
 		return nil, err
 	}
-	return &defaultLease[T]{
+	return &Lease[T]{
 		pool:  p,
 		inner: inner,
 	}, nil
 }
 
 // Stats returns a point-in-time snapshot of node and lease capacity metrics.
-func (p *defaultPool[T]) Stats() PoolStats {
-	nodeStats := p.nodes.Stats(p.clock.Now())
+func (p *Pool[T]) Stats() PoolStats {
+	nodeStats := p.nodes.Stats(p.nowFn())
 	committed, activeLeases := p.leases.Stats()
 	available := max(0.0, nodeStats.EffectiveRPS-committed)
 
@@ -198,7 +176,7 @@ func (p *defaultPool[T]) Stats() PoolStats {
 }
 
 // Close shuts down the lease manager, scheduler, and node pool.
-func (p *defaultPool[T]) Close() error {
+func (p *Pool[T]) Close() error {
 	p.leases.Close()
 	p.scheduler.Close()
 	p.nodes.Close()

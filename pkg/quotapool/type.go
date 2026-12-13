@@ -11,12 +11,6 @@ type Tier interface {
 	~int
 }
 
-// Clock supplies the current time for scheduling, pacing, and latency tracking.
-type Clock interface {
-	// Now returns the current time.
-	Now() (now time.Time)
-}
-
 // RequestFunc constructs a fresh HTTP request for a selected endpoint baseURL.
 type RequestFunc func(
 	ctx context.Context, baseURL string,

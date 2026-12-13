@@ -16,3 +16,6 @@ var ErrShedPreempted = errors.New("lease preempted by higher-priority work")
 
 // ErrPoolClosed indicates that the pool has been closed.
 var ErrPoolClosed = errors.New("pool is closed")
+
+// ErrInvalidDeadline indicates that a lease deadline is zero.
+var ErrInvalidDeadline = errors.New("lease deadline must not be zero")
